@@ -138,14 +138,16 @@ async fn probe_one(
             let _ = ws.close().await;
         }
         Err(error) => {
-            logger.debug(
-                "probe",
-                "control proxy gagal",
-                &[
-                    ("proxy", candidate.display_safe()),
-                    ("error", error.to_string()),
-                ],
-            );
+            if logger.debug_enabled() {
+                logger.debug(
+                    "probe",
+                    "control proxy gagal",
+                    &[
+                        ("proxy", candidate.display_safe()),
+                        ("error", error.to_string()),
+                    ],
+                );
+            }
             outcome.reason = Some("control");
             return outcome;
         }
@@ -160,14 +162,16 @@ async fn probe_one(
             drop(stream);
         }
         Err(error) => {
-            logger.debug(
-                "probe",
-                "data plane proxy gagal",
-                &[
-                    ("proxy", candidate.display_safe()),
-                    ("error", error.to_string()),
-                ],
-            );
+            if logger.debug_enabled() {
+                logger.debug(
+                    "probe",
+                    "data plane proxy gagal",
+                    &[
+                        ("proxy", candidate.display_safe()),
+                        ("error", error.to_string()),
+                    ],
+                );
+            }
             outcome.reason = Some("data_plane");
             return outcome;
         }
@@ -210,14 +214,16 @@ async fn probe_one(
             info.country
         }
         Ok(Err(error)) => {
-            logger.debug(
-                "probe",
-                "geo proxy gagal",
-                &[
-                    ("proxy", candidate.display_safe()),
-                    ("error", error.to_string()),
-                ],
-            );
+            if logger.debug_enabled() {
+                logger.debug(
+                    "probe",
+                    "geo proxy gagal",
+                    &[
+                        ("proxy", candidate.display_safe()),
+                        ("error", error.to_string()),
+                    ],
+                );
+            }
             outcome.reason = Some("geo");
             return outcome;
         }
@@ -230,15 +236,17 @@ async fn probe_one(
         outcome.reason = Some("country");
         return outcome;
     }
-    logger.debug(
-        "probe",
-        "proxy eligible",
-        &[
-            ("proxy", candidate.display_safe()),
-            ("country", country.to_string()),
-            ("ip", ip.to_string()),
-        ],
-    );
+    if logger.debug_enabled() {
+        logger.debug(
+            "probe",
+            "proxy eligible",
+            &[
+                ("proxy", candidate.display_safe()),
+                ("country", country.to_string()),
+                ("ip", ip.to_string()),
+            ],
+        );
+    }
     outcome.verified = Some(VerifiedExit {
         candidate,
         country,
@@ -297,67 +305,77 @@ async fn observed_exit_ip(
         let response = match send(&Route::Proxy(candidate.clone()), tls, &request, limit).await {
             Ok(response) => response,
             Err(error) => {
-                logger.debug(
-                    "probe",
-                    "exit teramati gagal terhubung",
-                    &[
-                        ("proxy", candidate.display_safe()),
-                        ("host", host.to_string()),
-                        ("error", error.to_string()),
-                    ],
-                );
+                if logger.debug_enabled() {
+                    logger.debug(
+                        "probe",
+                        "exit teramati gagal terhubung",
+                        &[
+                            ("proxy", candidate.display_safe()),
+                            ("host", host.to_string()),
+                            ("error", error.to_string()),
+                        ],
+                    );
+                }
                 continue;
             }
         };
         if response.status != 200 {
-            logger.debug(
-                "probe",
-                "exit teramati HTTP non-200",
-                &[
-                    ("proxy", candidate.display_safe()),
-                    ("host", host.to_string()),
-                    ("status", response.status.to_string()),
-                ],
-            );
+            if logger.debug_enabled() {
+                logger.debug(
+                    "probe",
+                    "exit teramati HTTP non-200",
+                    &[
+                        ("proxy", candidate.display_safe()),
+                        ("host", host.to_string()),
+                        ("status", response.status.to_string()),
+                    ],
+                );
+            }
             continue;
         }
         let text = match std::str::from_utf8(&response.body) {
             Ok(text) => text,
             Err(error) => {
-                logger.debug(
-                    "probe",
-                    "exit teramati bukan UTF-8",
-                    &[
-                        ("proxy", candidate.display_safe()),
-                        ("host", host.to_string()),
-                        ("error", error.to_string()),
-                    ],
-                );
+                if logger.debug_enabled() {
+                    logger.debug(
+                        "probe",
+                        "exit teramati bukan UTF-8",
+                        &[
+                            ("proxy", candidate.display_safe()),
+                            ("host", host.to_string()),
+                            ("error", error.to_string()),
+                        ],
+                    );
+                }
                 continue;
             }
         };
         match parse_echo_ip(text) {
             EchoParse::Ipv4(ip) => return Ok(Some(ip)),
             EchoParse::Ipv6 => {
-                logger.debug(
-                    "probe",
-                    "exit teramati IPv6 tidak didukung",
-                    &[
-                        ("proxy", candidate.display_safe()),
-                        ("host", host.to_string()),
-                    ],
-                );
+                if logger.debug_enabled() {
+                    logger.debug(
+                        "probe",
+                        "exit teramati IPv6 tidak didukung",
+                        &[
+                            ("proxy", candidate.display_safe()),
+                            ("host", host.to_string()),
+                        ],
+                    );
+                }
                 return Err("ipv6_exit");
             }
             EchoParse::Invalid => {
-                logger.debug(
-                    "probe",
-                    "exit teramati bukan IP",
-                    &[
-                        ("proxy", candidate.display_safe()),
-                        ("host", host.to_string()),
-                    ],
-                );
+                if logger.debug_enabled() {
+                    logger.debug(
+                        "probe",
+                        "exit teramati bukan IP",
+                        &[
+                            ("proxy", candidate.display_safe()),
+                            ("host", host.to_string()),
+                        ],
+                    );
+                }
             }
         }
     }
