@@ -91,7 +91,7 @@ pub struct RunArgs {
     /// Mode koneksi: proxy (lewat pool) atau direct (IP perangkat ini)
     #[arg(long, value_enum, default_value = "proxy")]
     pub mode: Mode,
-    /// File daftar proxy (default <data-dir>/proxies.txt atau sumber publik bawaan)
+    /// File daftar proxy (default <data-dir>/proxies.txt atau penyedia JSON publik bawaan)
     #[arg(long)]
     pub proxy_file: Option<PathBuf>,
     /// Izinkan endpoint proxy lokal/privat (mis. HTTP/SOCKS5 di loopback/LAN).
@@ -192,7 +192,7 @@ pub struct RegisterArgs {
 
 #[derive(Args, Debug)]
 pub struct ProbeArgs {
-    /// File daftar proxy (default <data-dir>/proxies.txt atau sumber publik bawaan)
+    /// File daftar proxy (default <data-dir>/proxies.txt atau penyedia JSON publik bawaan)
     #[arg(long)]
     pub proxy_file: Option<PathBuf>,
     /// Izinkan endpoint proxy lokal/privat (exit nyata tetap wajib publik dan lolos geo)

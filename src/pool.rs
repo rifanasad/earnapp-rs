@@ -58,6 +58,7 @@ pub async fn discover(
         }
     }
     if auto_proxy {
+        // Override uji (`--test-proxy-source`) tetap berupa daftar teks per baris.
         for url in &endpoints.proxy_sources {
             match fetch_text(tls, url).await {
                 Ok(content) => {
@@ -71,8 +72,9 @@ pub async fn discover(
                 Err(_) => discovery.source_errors = discovery.source_errors.saturating_add(1),
             }
         }
-        // Kanal metadata hanya aktif saat negara diminta eksplisit; hasilnya tetap
-        // kandidat mentah yang wajib lolos verifikasi exit teramati + geo.
+        // Sumber publik produksi berupa penyedia JSON ber-metadata IP + negara.
+        // Label negara hanya mempersempit suplai; kandidat tanpa negara tetap
+        // dilanjutkan dan negaranya ditentukan dari exit teramati saat probe.
         // Pada test-mode sumber eksternal dilewati agar tes tetap hermetic.
         if !endpoints.test_mode {
             let mut metadata = fetch_metadata_candidates(tls, policy, logger).await;

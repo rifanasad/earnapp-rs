@@ -1,11 +1,12 @@
 //! Kanal kandidat proxy ber-metadata dari API JSON.
 //!
-//! Metadata negara/datacenter/protokol di sini **hanya** mempersempit suplai
-//! sebelum probe. Keputusan eligibility tetap di rantai verifikasi exit teramati
-//! dan geo provider nyata (ADR-0047); tidak ada label negara yang dipakai langsung.
-//! Kanal ini diaktifkan hanya saat operator meminta negara eksplisit
-//! (`--single-ip <CC>`), supaya mode bebas tidak dibanjiri kandidat satu kawasan.
-//! Pada test-mode (`EARNAPPD_TEST_MODE=1`) sumber eksternal ini dilewati.
+//! `https://tiprouter.my.id/api/proxies?page=1&limit=10000` dan penyedia JSON
+//! sejenis dipakai sebagai sumber proxy publik bawaan. Metadata negara di sini
+//! **hanya** mempersempit suplai sebelum probe; keputusan eligibility tetap di
+//! rantai verifikasi exit teramati dan geo provider nyata (ADR-0047). Kandidat
+//! yang negaranya tidak tercantum di metadata tetap diteruskan, lalu negaranya
+//! ditentukan dari IP exit teramati saat probe. Pada test-mode
+//! (`EARNAPPD_TEST_MODE=1`) sumber eksternal ini dilewati.
 
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
@@ -22,22 +23,24 @@ use crate::transport::http::{send_bounded, Method, Request};
 use crate::transport::tls::TlsConfig;
 use crate::transport::Route;
 
-/// Sumber JSON yang membawa metadata negara/datacenter/protokol.
+/// Sumber JSON publik yang membawa IP + negara/protokol. Tiprouter diutamakan
+/// karena satu permintaan `limit=10000` memuat seluruh daftarnya.
 pub const METADATA_SOURCES: &[&str] = &[
     "https://tiprouter.my.id/api/proxies?page=1&limit=10000",
     "https://hproxy.com/api/proxy-list?format=json",
     "https://imtaqin.id/api/proxies",
 ];
 
-/// Batas body per sumber. Daftar terbesar saat ini ~3 MB; batas ini menjaga
-/// unduhan tetap terbatas tanpa menolak sumber yang sah.
-const MAX_METADATA_BODY: usize = 4 * 1024 * 1024;
+/// Batas body per sumber. Daftar terbesar saat ini ~2,5 MB; beri ruang agar
+/// daftar penuh tetap terbaca tanpa menolak sumber yang sah.
+const MAX_METADATA_BODY: usize = 8 * 1024 * 1024;
 
-/// Batas total kandidat metadata per siklus discovery. Cukup untuk mengisi
-/// jendela probe maintainer, tetapi tidak membanjiri pipeline saat startup.
-const MAX_CANDIDATES: usize = 512;
+/// Batas total kandidat metadata per siklus discovery. Cukup untuk menampung
+/// gabungan seluruh sumber publik (termasuk daftar penuh tiprouter), tetapi
+/// tetap terbatas agar pipeline tidak dibanjiri kandidat tak terhingga.
+const MAX_CANDIDATES: usize = 4096;
 
-const FETCH_TIMEOUT: Duration = Duration::from_secs(25);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// TTL cache hasil metadata saat ada sumber sukses, meredam unduhan/parse
 /// berulang saat discovery dipanggil tiap siklus maintainer.
@@ -125,17 +128,16 @@ pub async fn fetch_metadata_candidates(
     policy: &CountryPolicy,
     logger: &Logger,
 ) -> Vec<ProxyCandidate> {
-    let Some(allowed) = policy.explicit_countries() else {
-        return Vec::new();
-    };
-    if allowed.is_empty() {
-        return Vec::new();
-    }
-    let key = allowed
-        .iter()
-        .map(CountryCode::as_str)
-        .collect::<Vec<_>>()
-        .join(",");
+    let key = policy.explicit_countries().map_or_else(
+        || "*".to_owned(),
+        |allowed| {
+            allowed
+                .iter()
+                .map(CountryCode::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        },
+    );
     let now = Instant::now();
     if let Some(cached) = cache_get(&key, now) {
         return cached;
@@ -226,8 +228,9 @@ fn candidate_of(kind: SourceKind, item: &Value, policy: &CountryPolicy) -> Optio
     let host = string_field(item, &["ip"])?;
     let host = host.trim().parse::<Ipv4Addr>().ok()?.to_string();
     let port = port_field(item)?;
-    let country = country_of(item)?;
-    if !policy.allows(&country) {
+    // Negara dari metadata hanya penyaring awal. Bila tidak ada/tidak terbaca,
+    // kandidat tetap diteruskan; probe geo atas exit teramati yang menentukannya.
+    if country_of(item).is_some_and(|country| !policy.allows(&country)) {
         return None;
     }
     if is_transparent(item) {
@@ -405,33 +408,59 @@ mod tests {
     }
 
     #[test]
-    fn tiprouter_memakai_protokol_dan_menolak_transparan() {
+    fn tiprouter_memakai_protokol_dan_negara_hilang_diteruskan() {
         let body = r#"{"items":[
             {"ip":"203.0.113.7","port":"3128","country_code":"US","protocol":"http"},
             {"ip":"203.0.113.8","port":1080,"country_code":"US","protocol":"socks5"},
             {"ip":"203.0.113.9","port":1081,"country_code":"US","protocol":"ftp"},
             {"ip":"203.0.113.10","port":1082,"country_code":"US","protocol":"http",
-             "anonymity":"transparent"}
+             "anonymity":"transparent"},
+            {"ip":"203.0.113.11","port":3129,"protocol":"socks4"},
+            {"ip":"203.0.113.12","port":3130,"country_code":"UNKNOWN","protocol":"http"},
+            {"ip":"203.0.113.13","port":3131,"country_code":"DE","protocol":"http"}
         ]}"#;
         let parsed = parse_source(SourceKind::Tiprouter, body, &us_policy());
-        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.len(), 4);
         assert_eq!(parsed[0].port, 3128);
         assert_eq!(parsed[0].scheme, ProxyScheme::Http);
         assert_eq!(parsed[1].scheme, ProxyScheme::Socks5);
+        assert_eq!(parsed[2].host, "203.0.113.11");
+        assert_eq!(parsed[2].scheme, ProxyScheme::Socks4);
+        assert_eq!(parsed[3].host, "203.0.113.12");
+        assert_eq!(parsed[3].scheme, ProxyScheme::Http);
     }
 
     #[test]
-    fn imtaqin_menolak_http_tanpa_https_dan_negara_kosong() {
+    fn policy_bebas_menolak_negara_deny_dan_menerima_tanpa_negara() {
+        let policy = CountryPolicy::new(None).expect("policy");
+        let body = r#"{"items":[
+            {"ip":"203.0.113.20","port":8080,"country_code":"US","protocol":"http"},
+            {"ip":"203.0.113.21","port":8081,"country_code":"ID","protocol":"http"},
+            {"ip":"203.0.113.22","port":8082,"protocol":"socks5"}
+        ]}"#;
+        let parsed = parse_source(SourceKind::Tiprouter, body, &policy);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].host, "203.0.113.20");
+        assert_eq!(parsed[1].host, "203.0.113.22");
+    }
+
+    #[test]
+    fn imtaqin_menolak_http_tanpa_https_dan_meneruskan_negara_kosong() {
         let body = r#"{"proxies":[
             {"ip":"192.0.2.20","port":8080,"countryCode":"US","protocol":"http","https":true},
             {"ip":"192.0.2.21","port":8081,"countryCode":"US","protocol":"http","https":false},
             {"ip":"192.0.2.22","port":1080,"countryCode":"US","protocol":"socks5"},
-            {"ip":"192.0.2.23","port":8082,"country":"UNKNOWN","protocol":"http","https":true}
+            {"ip":"192.0.2.23","port":8082,"country":"UNKNOWN","protocol":"http","https":true},
+            {"ip":"192.0.2.24","port":1083,"country":"United States","protocol":"socks5"}
         ]}"#;
         let parsed = parse_source(SourceKind::Imtaqin, body, &us_policy());
-        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.len(), 4);
         assert_eq!(parsed[0].scheme, ProxyScheme::Http);
         assert_eq!(parsed[1].scheme, ProxyScheme::Socks5);
+        assert_eq!(parsed[2].host, "192.0.2.23");
+        assert_eq!(parsed[2].scheme, ProxyScheme::Http);
+        assert_eq!(parsed[3].host, "192.0.2.24");
+        assert_eq!(parsed[3].scheme, ProxyScheme::Socks5);
     }
 
     fn contoh_kandidat() -> ProxyCandidate {

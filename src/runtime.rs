@@ -1,6 +1,5 @@
 use crate::cli::TestArgs;
 use crate::error::{AppError, Result};
-use crate::proxy::PUBLIC_PROXY_SOURCES;
 use crate::transport::Target;
 
 #[derive(Clone, Debug)]
@@ -53,14 +52,7 @@ impl Endpoints {
             Some(value) => parse_host_port(value, test.test_sni.as_deref().unwrap_or("localhost"))?,
             None => Target::new("1.1.1.1", 443, "1.1.1.1"),
         };
-        let proxy_sources = if test.test_proxy_source.is_empty() {
-            PUBLIC_PROXY_SOURCES
-                .iter()
-                .map(|source| (*source).to_owned())
-                .collect()
-        } else {
-            test.test_proxy_source.clone()
-        };
+        let proxy_sources = test.test_proxy_source.clone();
         Ok(Self {
             control,
             register,
@@ -155,5 +147,20 @@ mod tests {
         assert_eq!(target.host, "127.0.0.1");
         assert_eq!(target.port, 8443);
         assert_eq!(target.server_name, "www.earnapp.com");
+    }
+
+    #[test]
+    fn sumber_proxy_bawaan_hanya_override_uji() {
+        let production = Endpoints::from_test(&TestArgs::default(), false).expect("endpoints");
+        assert!(production.proxy_sources.is_empty());
+        let test = TestArgs {
+            test_proxy_source: vec!["https://localhost:9443/proxies.txt".to_owned()],
+            ..TestArgs::default()
+        };
+        let endpoints = Endpoints::from_test(&test, true).expect("endpoints");
+        assert_eq!(
+            endpoints.proxy_sources,
+            vec!["https://localhost:9443/proxies.txt".to_owned()]
+        );
     }
 }

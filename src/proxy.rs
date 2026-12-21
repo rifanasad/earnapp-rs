@@ -4,12 +4,6 @@ use std::net::Ipv6Addr;
 use serde::Serialize;
 use thiserror::Error;
 
-pub const PUBLIC_PROXY_SOURCES: &[&str] = &[
-    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
-    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
-    "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/all/data.txt",
-];
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxyScheme {
