@@ -48,7 +48,13 @@ fn shared_exit_merotasi_semua_worker_saat_decline() -> TestResult {
         let mock = Mock::start(MockOptions::new("decline_and_rotate")).await?;
         let data = TempDir::new("shared")?;
         write_nodes_many(data.path(), 2)?;
-        let args = daemon_args(data.path(), mock.ready(), "proxy", true, &["--single-ip", "DE"]);
+        let args = daemon_args(
+            data.path(),
+            mock.ready(),
+            "proxy",
+            true,
+            &["--single-ip", "DE"],
+        );
         let mut daemon = Daemon::spawn(&args, true)?;
         mock.wait_events("decline_closed", 1, Duration::from_secs(25))
             .await?;

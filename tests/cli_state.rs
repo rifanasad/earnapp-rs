@@ -163,7 +163,10 @@ fn probe_dan_doctor_validasi_argumen() -> TestResult {
     }
     let bad = TempDir::new("doctor-bad-nodes")?;
     write_file(&bad.join("nodes.txt"), "bukan-uuid\n")?;
-    let out = run_cli_args(&cli_args(&bad, &["doctor", "--mode", "proxy", "--json"]), &[])?;
+    let out = run_cli_args(
+        &cli_args(&bad, &["doctor", "--mode", "proxy", "--json"]),
+        &[],
+    )?;
     ensure_exit(&out, 5)?;
     Ok(())
 }

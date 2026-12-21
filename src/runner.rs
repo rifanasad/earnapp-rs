@@ -407,11 +407,9 @@ fn route_for_worker(
     match (config.mode, config.shared_exit) {
         (Mode::Direct, _) => Route::Direct,
         (Mode::Proxy, true) => shared.clone(),
-        (Mode::Proxy, false) if config.country.is_random() => {
-            select_exit(exits, &config.country)
-                .map(|exit| Route::Proxy(exit.candidate))
-                .unwrap_or_else(|| shared.clone())
-        }
+        (Mode::Proxy, false) if config.country.is_random() => select_exit(exits, &config.country)
+            .map(|exit| Route::Proxy(exit.candidate))
+            .unwrap_or_else(|| shared.clone()),
         (Mode::Proxy, false) => exits
             .get(id % exits.len().max(1))
             .map(|exit| Route::Proxy(exit.candidate.clone()))

@@ -183,9 +183,15 @@ fn flag_negara_dan_exit_policy_lama_ditolak() -> TestResult {
             &["run", "--exit-policy", "shared", "--dry-run"],
             "--exit-policy",
         ),
-        (&["run", "--country-seed", "42", "--dry-run"], "--country-seed"),
+        (
+            &["run", "--country-seed", "42", "--dry-run"],
+            "--country-seed",
+        ),
         (&["run", "--respect-deny", "--dry-run"], "--respect-deny"),
-        (&["run", "--deny-country", "US", "--dry-run"], "--deny-country"),
+        (
+            &["run", "--deny-country", "US", "--dry-run"],
+            "--deny-country",
+        ),
         (&["probe", "--country-seed", "42"], "--country-seed"),
         (&["doctor", "--exit-policy", "shared"], "--exit-policy"),
     ];
