@@ -142,16 +142,12 @@ pub async fn fetch_metadata_candidates(
     if let Some(cached) = cache_get(&key, now) {
         return cached;
     }
-    let mut seen = HashSet::new();
-    let mut candidates = Vec::new();
+    let mut sources: Vec<Vec<ProxyCandidate>> = Vec::new();
     let mut ok_sources = 0_usize;
     for url in METADATA_SOURCES {
         let kind = SourceKind::of(url);
         let body = match fetch_body(tls, url).await {
-            Ok(body) => {
-                ok_sources = ok_sources.saturating_add(1);
-                body
-            }
+            Ok(body) => body,
             Err(error) => {
                 logger.debug(
                     "proxy-api",
@@ -161,7 +157,23 @@ pub async fn fetch_metadata_candidates(
                 continue;
             }
         };
-        let parsed = parse_source(kind, &body, policy);
+        let parsed = match parse_source(kind, &body, policy) {
+            Ok(parsed) => {
+                ok_sources = ok_sources.saturating_add(1);
+                parsed
+            }
+            Err(error) => {
+                logger.debug(
+                    "proxy-api",
+                    "sumber metadata tidak valid",
+                    &[
+                        ("sumber", kind.label().to_owned()),
+                        ("error", error.to_owned()),
+                    ],
+                );
+                continue;
+            }
+        };
         logger.debug(
             "proxy-api",
             "sumber metadata diproses",
@@ -170,13 +182,9 @@ pub async fn fetch_metadata_candidates(
                 ("kandidat", parsed.len().to_string()),
             ],
         );
-        for candidate in parsed {
-            if candidates.len() >= MAX_CANDIDATES {
-                break;
-            }
-            push_unique(&mut candidates, &mut seen, candidate);
-        }
+        sources.push(parsed);
     }
+    let candidates = interleave_sources(sources);
     cache_store(&key, ok_sources, &candidates, Instant::now());
     candidates
 }
@@ -205,20 +213,59 @@ async fn fetch_body(tls: &TlsConfig, url: &str) -> Result<String, String> {
     String::from_utf8(response.body).map_err(|error| error.to_string())
 }
 
-fn parse_source(kind: SourceKind, body: &str, policy: &CountryPolicy) -> Vec<ProxyCandidate> {
-    let Ok(document) = serde_json::from_str::<Value>(body) else {
-        return Vec::new();
-    };
+fn parse_source(
+    kind: SourceKind,
+    body: &str,
+    policy: &CountryPolicy,
+) -> Result<Vec<ProxyCandidate>, &'static str> {
+    let document = serde_json::from_str::<Value>(body).map_err(|_| "json tidak valid")?;
     let items = match kind {
-        SourceKind::Hproxy => document.as_array().map(Vec::as_slice).unwrap_or(&[]),
-        SourceKind::Tiprouter => array_field(&document, "items"),
-        SourceKind::Imtaqin => array_field(&document, "proxies"),
+        SourceKind::Hproxy => document
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or("array tidak tersedia")?,
+        SourceKind::Tiprouter => array_field(&document, "items").ok_or("items tidak tersedia")?,
+        SourceKind::Imtaqin => array_field(&document, "proxies").ok_or("proxies tidak tersedia")?,
     };
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
     for item in items {
         if let Some(candidate) = candidate_of(kind, item, policy) {
             push_unique(&mut candidates, &mut seen, candidate);
+        }
+    }
+    Ok(candidates)
+}
+
+/// Gabungkan kandidat dari semua sumber secara bergiliran sampai batas total,
+/// sehingga satu sumber besar tidak menghabiskan kuota sumber lain.
+fn interleave_sources(sources: Vec<Vec<ProxyCandidate>>) -> Vec<ProxyCandidate> {
+    let total: usize = sources.iter().map(Vec::len).sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut cursors = vec![0_usize; sources.len()];
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::with_capacity(total.min(MAX_CANDIDATES));
+    while candidates.len() < MAX_CANDIDATES {
+        let mut progressed = false;
+        for (index, source) in sources.iter().enumerate() {
+            if candidates.len() >= MAX_CANDIDATES {
+                break;
+            }
+            while let Some(candidate) = source.get(cursors[index]) {
+                cursors[index] += 1;
+                progressed = true;
+                if candidates.len() >= MAX_CANDIDATES {
+                    break;
+                }
+                if push_unique(&mut candidates, &mut seen, candidate.clone()) {
+                    break;
+                }
+            }
+        }
+        if !progressed {
+            break;
         }
     }
     candidates
@@ -273,18 +320,17 @@ fn push_unique(
     candidates: &mut Vec<ProxyCandidate>,
     seen: &mut HashSet<String>,
     candidate: ProxyCandidate,
-) {
+) -> bool {
     if seen.insert(candidate.endpoint()) {
         candidates.push(candidate);
+        true
+    } else {
+        false
     }
 }
 
-fn array_field<'a>(document: &'a Value, name: &str) -> &'a [Value] {
-    document
-        .get(name)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
+fn array_field<'a>(document: &'a Value, name: &str) -> Option<&'a [Value]> {
+    document.get(name).and_then(Value::as_array).map(Vec::as_slice)
 }
 
 fn string_field(item: &Value, names: &[&str]) -> Option<String> {
@@ -310,12 +356,19 @@ fn port_field(item: &Value) -> Option<u16> {
 }
 
 fn country_of(item: &Value) -> Option<CountryCode> {
-    let raw = string_field(item, &["country_code", "countryCode", "country"])?;
-    let code = raw.trim().to_ascii_uppercase();
-    if code.len() != 2 {
-        return None;
+    for name in ["country_code", "countryCode", "country"] {
+        let Some(value) = item.get(name).and_then(Value::as_str) else {
+            continue;
+        };
+        let code = value.trim().to_ascii_uppercase();
+        if code.len() != 2 {
+            continue;
+        }
+        if let Ok(country) = code.parse::<CountryCode>() {
+            return Some(country);
+        }
     }
-    code.parse::<CountryCode>().ok()
+    None
 }
 
 fn is_transparent(item: &Value) -> bool {
@@ -378,7 +431,9 @@ mod tests {
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
-    use super::{cache_fresh, parse_source, push_unique, SourceKind};
+    use super::{
+        cache_fresh, interleave_sources, parse_source, push_unique, SourceKind, MAX_CANDIDATES,
+    };
     use crate::country::CountryPolicy;
     use crate::proxy::{ProxyCandidate, ProxyScheme};
 
@@ -400,7 +455,7 @@ mod tests {
             {"ip":"198.51.100.14","port":8084,"country_code":"US","status":"alive",
              "is_datacenter":false,"protocols":["socks4"]}
         ]"#;
-        let parsed = parse_source(SourceKind::Hproxy, body, &us_policy());
+        let parsed = parse_source(SourceKind::Hproxy, body, &us_policy()).expect("hproxy");
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].host, "198.51.100.10");
         assert_eq!(parsed[0].scheme, ProxyScheme::Socks5);
@@ -419,7 +474,7 @@ mod tests {
             {"ip":"203.0.113.12","port":3130,"country_code":"UNKNOWN","protocol":"http"},
             {"ip":"203.0.113.13","port":3131,"country_code":"DE","protocol":"http"}
         ]}"#;
-        let parsed = parse_source(SourceKind::Tiprouter, body, &us_policy());
+        let parsed = parse_source(SourceKind::Tiprouter, body, &us_policy()).expect("tiprouter");
         assert_eq!(parsed.len(), 4);
         assert_eq!(parsed[0].port, 3128);
         assert_eq!(parsed[0].scheme, ProxyScheme::Http);
@@ -438,7 +493,7 @@ mod tests {
             {"ip":"203.0.113.21","port":8081,"country_code":"ID","protocol":"http"},
             {"ip":"203.0.113.22","port":8082,"protocol":"socks5"}
         ]}"#;
-        let parsed = parse_source(SourceKind::Tiprouter, body, &policy);
+        let parsed = parse_source(SourceKind::Tiprouter, body, &policy).expect("tiprouter");
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].host, "203.0.113.20");
         assert_eq!(parsed[1].host, "203.0.113.22");
@@ -453,7 +508,7 @@ mod tests {
             {"ip":"192.0.2.23","port":8082,"country":"UNKNOWN","protocol":"http","https":true},
             {"ip":"192.0.2.24","port":1083,"country":"United States","protocol":"socks5"}
         ]}"#;
-        let parsed = parse_source(SourceKind::Imtaqin, body, &us_policy());
+        let parsed = parse_source(SourceKind::Imtaqin, body, &us_policy()).expect("imtaqin");
         assert_eq!(parsed.len(), 4);
         assert_eq!(parsed[0].scheme, ProxyScheme::Http);
         assert_eq!(parsed[1].scheme, ProxyScheme::Socks5);
@@ -489,5 +544,72 @@ mod tests {
         assert!(!cache_fresh(base, base + Duration::from_secs(600), 1));
         assert!(cache_fresh(base, base + Duration::from_secs(119), 0));
         assert!(!cache_fresh(base, base + Duration::from_secs(120), 0));
+    }
+
+    #[test]
+    fn country_mencoba_field_berikutnya_bila_field_awal_tidak_valid() {
+        let body = r#"{"items":[
+            {"ip":"203.0.113.30","port":8080,"country_code":"UNKNOWN","countryCode":"US",
+             "protocol":"http"},
+            {"ip":"203.0.113.31","port":8081,"country_code":"UNKNOWN","country":"DE",
+             "protocol":"http"},
+            {"ip":"203.0.113.32","port":8082,"country_code":"","country":"US",
+             "protocol":"http"}
+        ]}"#;
+        let parsed = parse_source(SourceKind::Tiprouter, body, &us_policy()).expect("tiprouter");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].host, "203.0.113.30");
+        assert_eq!(parsed[1].host, "203.0.113.32");
+    }
+
+    #[test]
+    fn respons_200_rusak_tidak_dihitung_sumber_sukses() {
+        let policy = us_policy();
+        assert!(parse_source(SourceKind::Tiprouter, "bukan json", &policy).is_err());
+        assert!(parse_source(SourceKind::Tiprouter, r#"{"data":[]}"#, &policy).is_err());
+        assert!(parse_source(SourceKind::Hproxy, r#"{"items":[]}"#, &policy).is_err());
+        let empty = parse_source(SourceKind::Imtaqin, r#"{"proxies":[]}"#, &policy)
+            .expect("skema valid");
+        assert!(empty.is_empty());
+        let base = Instant::now();
+        assert!(cache_fresh(base, base + Duration::from_secs(119), 0));
+        assert!(!cache_fresh(base, base + Duration::from_secs(121), 0));
+    }
+
+    fn kandidat_seri(prefix: &str, jumlah: usize) -> Vec<ProxyCandidate> {
+        (0..jumlah)
+            .map(|index| ProxyCandidate {
+                scheme: ProxyScheme::Http,
+                host: format!("{prefix}{index}.example"),
+                port: 8000,
+                credentials: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sumber_besar_tidak_menghabiskan_kuota_sumber_lain() {
+        let sources = vec![
+            kandidat_seri("a", MAX_CANDIDATES + 100),
+            kandidat_seri("b", 5),
+            kandidat_seri("c", 5),
+        ];
+        let merged = interleave_sources(sources);
+        assert_eq!(merged.len(), MAX_CANDIDATES);
+        let mut from_b = 0_usize;
+        let mut from_c = 0_usize;
+        for candidate in &merged {
+            if candidate.host.starts_with('b') {
+                from_b += 1;
+            }
+            if candidate.host.starts_with('c') {
+                from_c += 1;
+            }
+        }
+        assert_eq!(from_b, 5);
+        assert_eq!(from_c, 5);
+        assert!(merged[0].host.starts_with('a'));
+        assert!(merged[1].host.starts_with('b'));
+        assert!(merged[2].host.starts_with('c'));
     }
 }
