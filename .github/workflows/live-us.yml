@@ -49,9 +49,6 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 360
-    env:
-      LIVE_DIR: ${{ runner.temp }}/earnappd-live
-      LIVE_DATA: ${{ runner.temp }}/earnappd-live-data
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Unduh binary
@@ -62,6 +59,8 @@ jobs:
       - name: Siapkan binary dan direktori data
         run: |
           set -euo pipefail
+          LIVE_DIR="$RUNNER_TEMP/earnappd-live"
+          LIVE_DATA="$RUNNER_TEMP/earnappd-live-data"
           test -f dist/earnappd
           (cd dist && sha256sum -c earnappd.sha256)
           chmod 755 dist/earnappd
@@ -71,6 +70,8 @@ jobs:
       - name: Cek negara egress
         run: |
           set -uo pipefail
+          LIVE_DIR="$RUNNER_TEMP/earnappd-live"
+          LIVE_DATA="$RUNNER_TEMP/earnappd-live-data"
           rc=0
           "$BIN" --data-dir "$LIVE_DATA" doctor --mode direct --egress-ip --json \
             > "$LIVE_DIR/doctor.json" 2> "$LIVE_DIR/doctor.err" || rc=$?
@@ -91,6 +92,8 @@ jobs:
           NODES_B64: ${{ secrets.EARNAPPD_NODES_B64 }}
         run: |
           set -uo pipefail
+          LIVE_DIR="$RUNNER_TEMP/earnappd-live"
+          LIVE_DATA="$RUNNER_TEMP/earnappd-live-data"
           if [ -n "${NODES_B64:-}" ]; then
             printf '%s' "$NODES_B64" | base64 -d > "$LIVE_DATA/nodes.txt"
             chmod 600 "$LIVE_DATA/nodes.txt"
@@ -121,6 +124,8 @@ jobs:
           MAX_WORKERS: ${{ inputs.max_workers }}
         run: |
           set -euo pipefail
+          LIVE_DIR="$RUNNER_TEMP/earnappd-live"
+          LIVE_DATA="$RUNNER_TEMP/earnappd-live-data"
           case "$RUN_SECONDS" in ''|*[!0-9]*) echo "run_seconds tidak valid" >&2; exit 2;; esac
           case "$MAX_WORKERS" in ''|*[!0-9]*) echo "max_workers tidak valid" >&2; exit 2;; esac
           test -s "$LIVE_DATA/nodes.txt"
@@ -145,6 +150,8 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
+          LIVE_DIR="$RUNNER_TEMP/earnappd-live"
+          LIVE_DATA="$RUNNER_TEMP/earnappd-live-data"
           mkdir -p "$LIVE_DIR"
           for file in doctor.json doctor.err register.log run.log; do
             [ -f "$LIVE_DIR/$file" ] || : > "$LIVE_DIR/$file"
