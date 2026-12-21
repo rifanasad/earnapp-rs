@@ -94,40 +94,47 @@ impl RegGate {
 
     /// Tunggu slot pacing, lalu periksa breaker. Sleep dilakukan di luar mutex.
     pub async fn acquire(&self) -> GateDecision {
-        let wait = {
-            let mut state = self.state.lock().await;
-            if let Some(opened_at) = state.opened_at {
-                let elapsed = opened_at.elapsed();
-                if elapsed < self.config.breaker_cooldown {
-                    return GateDecision::BreakerOpen {
-                        retry_in: self.config.breaker_cooldown - elapsed,
-                    };
+        loop {
+            let wait = {
+                let mut state = self.state.lock().await;
+                if let Some(opened_at) = state.opened_at {
+                    let elapsed = opened_at.elapsed();
+                    if elapsed < self.config.breaker_cooldown {
+                        return GateDecision::BreakerOpen {
+                            retry_in: self.config.breaker_cooldown - elapsed,
+                        };
+                    }
+                    // Cooldown habis: half-open. Hanya satu probe pada satu waktu;
+                    // hasil probe (sukses/transient) menutup atau membuka kembali.
+                    if state.probe_in_flight {
+                        return GateDecision::BreakerOpen {
+                            retry_in: Duration::ZERO,
+                        };
+                    }
+                    state.probe_in_flight = true;
+                    state.next_slot = Instant::now()
+                        .checked_add(self.config.min_interval)
+                        .unwrap_or_else(Instant::now);
+                    return GateDecision::Allow;
                 }
-                // Cooldown habis: half-open. Hanya satu probe pada satu waktu;
-                // hasil probe (sukses/transient) menutup atau membuka kembali.
-                if state.probe_in_flight {
-                    return GateDecision::BreakerOpen {
-                        retry_in: Duration::ZERO,
-                    };
-                }
-                state.probe_in_flight = true;
-                state.next_slot = Instant::now()
+                let now = Instant::now();
+                let earliest = state.next_slot.max(now);
+                let wait = earliest.saturating_duration_since(now);
+                state.next_slot = earliest
                     .checked_add(self.config.min_interval)
-                    .unwrap_or_else(Instant::now);
+                    .unwrap_or(earliest);
+                wait
+            };
+            if wait.is_zero() {
                 return GateDecision::Allow;
             }
-            let now = Instant::now();
-            let earliest = state.next_slot.max(now);
-            let wait = earliest.saturating_duration_since(now);
-            state.next_slot = earliest
-                .checked_add(self.config.min_interval)
-                .unwrap_or(earliest);
-            wait
-        };
-        if !wait.is_zero() {
             tokio::time::sleep(wait).await;
+            // Breaker bisa terbuka selama sleep; jangan lolos hanya karena slot
+            // sudah direservasi sebelum breaker terbuka.
+            if self.state.lock().await.opened_at.is_none() {
+                return GateDecision::Allow;
+            }
         }
-        GateDecision::Allow
     }
 
     /// Registrasi sukses: breaker tertutup dan streak direset.
@@ -150,8 +157,12 @@ impl RegGate {
     }
 
     /// Kegagalan permanen (4xx lain): masalah konfigurasi dan pemanggil
-    /// fail-closed; kesehatan endpoint (streak transient) tidak terpengaruh.
-    pub async fn report_permanent(&self) {}
+    /// fail-closed; kesehatan endpoint (streak transient) tidak terpengaruh,
+    /// tetapi klaim probe half-open tetap dilepas agar gate tidak macet.
+    pub async fn report_permanent(&self) {
+        let mut state = self.state.lock().await;
+        state.probe_in_flight = false;
+    }
 
     /// Attempt dibuang sebelum selesai (mis. sesi dibatalkan): lepaskan klaim
     /// probe half-open tanpa mengubah streak maupun status breaker.
@@ -253,6 +264,44 @@ mod tests {
         assert_eq!(gate.acquire().await, GateDecision::Allow);
         gate.report_abandoned().await;
         assert_eq!(gate.acquire().await, GateDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn permanent_setelah_probe_melepas_klaim() {
+        let gate = RegGate::new(fast_config());
+        for _ in 0..3 {
+            let _ = gate.acquire().await;
+            gate.report_transient().await;
+        }
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        assert_eq!(gate.acquire().await, GateDecision::Allow);
+        gate.report_permanent().await;
+        assert_eq!(gate.acquire().await, GateDecision::Allow);
+        assert!(matches!(
+            gate.acquire().await,
+            GateDecision::BreakerOpen { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn sleeper_tidak_lolos_setelah_breaker_terbuka() {
+        let gate = Arc::new(RegGate::new(RegGateConfig {
+            min_interval: Duration::from_millis(200),
+            breaker_threshold: 1,
+            breaker_cooldown: Duration::from_secs(5),
+        }));
+        assert_eq!(gate.acquire().await, GateDecision::Allow);
+        let sleeping = {
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move { gate.acquire().await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!sleeping.is_finished(), "worker kedua harus menunggu slot");
+        gate.report_transient().await;
+        match sleeping.await.expect("task") {
+            GateDecision::BreakerOpen { retry_in } => assert!(retry_in > Duration::ZERO),
+            GateDecision::Allow => panic!("sleeper tidak boleh lolos setelah breaker terbuka"),
+        }
     }
 
     #[tokio::test]

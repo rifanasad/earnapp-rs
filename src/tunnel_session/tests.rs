@@ -31,13 +31,18 @@ fn format_dns_mengikuti_bentuk_resmi() {
     assert_eq!(a, vec![json!("203.0.113.1")]);
     let aaaa = format_dns(v4.clone(), v6.clone(), Some("resolve6")).expect("resolve6");
     assert_eq!(aaaa, vec![json!("2001:db8::1")]);
-    let both = format_dns(v4.clone(), v6, Some("resolve")).expect("resolve");
+    let both = format_dns(v4.clone(), v6.clone(), Some("resolve")).expect("resolve");
     assert_eq!(
         both,
         vec![
             json!({"address": "203.0.113.1", "family": 4}),
-            json!({"address": "2001:db8::1", "family": 4}),
+            json!({"address": "2001:db8::1", "family": 6}),
         ]
+    );
+    let only_v6 = format_dns(Vec::new(), v6, Some("resolve")).expect("resolve v6");
+    assert_eq!(
+        only_v6,
+        vec![json!({"address": "2001:db8::1", "family": 6})]
     );
     assert!(format_dns(v4, vec!["2001:db8::1".to_owned()], Some("resolve9")).is_none());
     assert!(format_dns(Vec::new(), Vec::new(), Some("resolve4")).is_none());

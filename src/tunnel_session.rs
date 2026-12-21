@@ -1101,8 +1101,9 @@ async fn query_dns(domain: &str, resolve_type: Option<&str>) -> Option<Vec<Value
 }
 
 /// Bentuk hasil mengikuti `cmd_dns` resmi: `resolve4`/`resolve6` mengembalikan
-/// array string alamat; tanpa `resolve_type` (default resolve4) atau `resolve`
-/// mengembalikan array `{address, family:4}`. `resolve_type` tak dikenal ditolak.
+/// array string alamat; tanpa `resolve_type` (default resolve4) mengembalikan
+/// array `{address, family:4}`; `resolve` mengembalikan v4 (`family:4`) lalu v6
+/// (`family:6`). `resolve_type` tak dikenal ditolak.
 fn format_dns(v4: Vec<String>, v6: Vec<String>, resolve_type: Option<&str>) -> Option<Vec<Value>> {
     let records: Vec<Value> = match resolve_type {
         Some("resolve4") => v4.into_iter().map(Value::String).collect(),
@@ -1111,11 +1112,16 @@ fn format_dns(v4: Vec<String>, v6: Vec<String>, resolve_type: Option<&str>) -> O
             .into_iter()
             .map(|address| json!({ "address": address, "family": 4 }))
             .collect(),
-        Some("resolve") => v4
-            .into_iter()
-            .chain(v6)
-            .map(|address| json!({ "address": address, "family": 4 }))
-            .collect(),
+        Some("resolve") => {
+            let mut records = Vec::with_capacity(v4.len() + v6.len());
+            for address in v4 {
+                records.push(json!({ "address": address, "family": 4 }));
+            }
+            for address in v6 {
+                records.push(json!({ "address": address, "family": 6 }));
+            }
+            records
+        }
         Some(_) => return None,
     };
     if records.is_empty() {
