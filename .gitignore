@@ -1,0 +1,51 @@
+# Artefak Rust & build
+/target/
+__pycache__/
+*.pyc
+**/*.rs.bk
+*.pdb
+
+# Artefak rilis / unduhan CI
+/dist/
+artifacts/
+*.apk
+*.aab
+*.so
+*.a
+*.o
+*.tar.gz
+*.zip
+*.sha256
+build-info.json
+
+# State runtime & data sensitif (tidak boleh masuk repo)
+nodes.txt
+proxies.txt
+proxies_banned.txt
+new_node_urls.txt
+nodes_meta.json
+state.json
+*.lock
+!Cargo.lock
+consent
+oldcid
+us_pool.txt
+.env
+.env.*
+
+# Data dir / tmp lokal
+.tmp/
+tmp/
+*.log
+
+# Paket audit eksternal yang tidak boleh masuk repo (berisi biner/arsip resmi)
+earnapp-1.665.73-paket-lengkap/
+
+# State orchestrasi lokal
+.slim/deepwork/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

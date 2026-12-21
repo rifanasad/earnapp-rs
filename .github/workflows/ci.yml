@@ -1,0 +1,59 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.93.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Siapkan dan periksa lockfile
+        run: |
+          cargo generate-lockfile
+          if git ls-files --error-unmatch Cargo.lock >/dev/null 2>&1; then
+            git diff --exit-code -- Cargo.lock
+          fi
+      - name: Simpan lockfile untuk bootstrap
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cargo-lock-${{ github.run_id }}
+          path: Cargo.lock
+          retention-days: 1
+      - name: Guard repository
+        run: bash scripts/check-repo.sh
+      - name: Pasang cargo-deny
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        with:
+          tool: cargo-deny@0.22.3
+      - name: Pasang cargo-audit
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        with:
+          tool: cargo-audit@0.23.0
+      - name: Audit dependency
+        run: |
+          cargo deny check
+          cargo audit
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-features --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --all-features --all-targets
+      - name: Dokumentasi
+        run: cargo doc --locked --all-features --no-deps

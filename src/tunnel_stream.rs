@@ -1,0 +1,381 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+use crate::node_state::WorkerActivity;
+use crate::obs::Logger;
+use crate::transport::BoxStream;
+use crate::tunnel_egress::Egress;
+use crate::tunnel_flow::{now_ms, OutboundWindow, TimelinePoint, TrafficTracker};
+use crate::tunnel_queue::IngressReceiver;
+use crate::tunnel_session::SessionEvent;
+
+/// Batas idle socket stream TCP (paritas `sock.setTimeout(60s)` resmi):
+/// socket tanpa aktivitas baca/tulis selama 60 dtk ditutup agar slot stream
+/// dibebaskan untuk koneksi lain.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Konteks relay satu stream TCP: antrean keluar bersama, event sesi, dan
+/// kendali aliran opsional untuk stream `use_ack`.
+pub struct StreamContext {
+    pub vfd: u32,
+    pub egress: Arc<Egress>,
+    pub logger: Arc<Logger>,
+    pub activity: WorkerActivity,
+    pub events: mpsc::Sender<SessionEvent>,
+    pub window: Option<Arc<OutboundWindow>>,
+    pub send_ack: bool,
+}
+
+/// Relay satu koneksi TCP: baca socket -> antrean egress (berbatas, adil),
+/// dan antrean ingress -> tulis socket. Backpressure hanya menahan stream ini.
+pub async fn stream_task(
+    socket: BoxStream,
+    inbound: IngressReceiver,
+    read_buffer: usize,
+    context: StreamContext,
+) -> u32 {
+    stream_task_with_idle(socket, inbound, read_buffer, STREAM_IDLE_TIMEOUT, context).await
+}
+
+pub(crate) async fn emit_timeline(context: &StreamContext, points: Vec<TimelinePoint>) {
+    for point in points {
+        let event = SessionEvent::Timeline {
+            vfd: context.vfd,
+            point,
+        };
+        let _ = context.events.send(event).await;
+    }
+}
+
+pub(crate) async fn push_outbound(
+    bytes: &[u8],
+    window: Option<&Arc<OutboundWindow>>,
+    egress: &Egress,
+    vfd: u32,
+) -> bool {
+    let Some(window) = window else {
+        return egress.push(vfd, bytes.to_vec()).await;
+    };
+    let mut offset = 0_usize;
+    while offset < bytes.len() {
+        match window.reserve(bytes.len().saturating_sub(offset)) {
+            None => return false,
+            Some(0) => {
+                if !window.wait_room().await {
+                    return false;
+                }
+            }
+            Some(taken) => {
+                let end = offset.saturating_add(taken);
+                if !egress.push(vfd, bytes[offset..end].to_vec()).await {
+                    return false;
+                }
+                offset = end;
+            }
+        }
+    }
+    true
+}
+
+async fn stream_task_with_idle(
+    mut socket: BoxStream,
+    mut inbound: IngressReceiver,
+    read_buffer: usize,
+    idle_timeout: Duration,
+    context: StreamContext,
+) -> u32 {
+    let vfd = context.vfd;
+    let mut buffer = vec![0_u8; read_buffer];
+    let mut tracker = TrafficTracker::new();
+    let mut uploaded = 0_u64;
+    let mut downloaded = 0_u64;
+    let mut posted_ack = 0_u64;
+    let idle = tokio::time::sleep(idle_timeout);
+    tokio::pin!(idle);
+    loop {
+        tokio::select! {
+            result = socket.read(&mut buffer) => {
+                match result {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
+                        let points = tracker.on_socket_data(count_u64, now_ms());
+                        emit_timeline(&context, points).await;
+                        let sent = push_outbound(
+                            &buffer[..count],
+                            context.window.as_ref(),
+                            &context.egress,
+                            vfd,
+                        )
+                        .await;
+                        if !sent {
+                            break;
+                        }
+                        uploaded = uploaded.saturating_add(count_u64);
+                        idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                        context.activity.touch();
+                    }
+                }
+            }
+            incoming = inbound.recv() => {
+                match incoming {
+                    Some(bytes) => {
+                        match tokio::time::timeout(idle_timeout, socket.write_all(&bytes)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => break,
+                            Err(_) => {
+                                context.logger.debug(
+                                    "tunnel",
+                                    "stream ditutup karena write timeout",
+                                    &[("vfd", vfd.to_string())],
+                                );
+                                break;
+                            }
+                        }
+                        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                        downloaded = downloaded.saturating_add(len);
+                        if let Some(point) = tracker.on_peer_data(len, now_ms()) {
+                            emit_timeline(&context, vec![point]).await;
+                        }
+                        if context.send_ack && downloaded > posted_ack {
+                            let event = SessionEvent::Ack { vfd, ack: downloaded };
+                            let _ = context.events.send(event).await;
+                            posted_ack = downloaded;
+                        }
+                        idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                        context.activity.touch();
+                    }
+                    None => break,
+                }
+            }
+            () = &mut idle => {
+                context.logger.debug(
+                    "tunnel",
+                    "stream ditutup karena idle",
+                    &[
+                        ("vfd", vfd.to_string()),
+                        ("idle_s", idle_timeout.as_secs().to_string()),
+                    ],
+                );
+                break;
+            }
+        }
+    }
+    context.logger.debug(
+        "tunnel",
+        "stream selesai",
+        &[
+            ("vfd", vfd.to_string()),
+            ("socket_ke_peer", uploaded.to_string()),
+            ("peer_ke_socket", downloaded.to_string()),
+        ],
+    );
+    vfd
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::mpsc;
+
+    use super::{stream_task_with_idle, StreamContext};
+    use crate::node_state::WorkerActivity;
+    use crate::obs::{LogFormat, LogLevel, Logger};
+    use crate::tunnel_egress::Egress;
+    use crate::tunnel_flow::{OutboundWindow, TimelineKind};
+    use crate::tunnel_queue::{Ingress, PcqConfig};
+    use crate::tunnel_session::SessionEvent;
+
+    fn context(
+        vfd: u32,
+        egress: Arc<Egress>,
+        events: mpsc::Sender<SessionEvent>,
+        window: Option<Arc<OutboundWindow>>,
+        send_ack: bool,
+    ) -> StreamContext {
+        StreamContext {
+            vfd,
+            egress,
+            logger: Arc::new(Logger::new(LogLevel::Error, LogFormat::Text)),
+            activity: WorkerActivity::new(),
+            events,
+            window,
+            send_ack,
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_ditutup_setelah_idle_timeout() {
+        let (socket, _peer) = tokio::io::duplex(1024);
+        let pcq = PcqConfig::default();
+        let (_ingress, receiver) = Ingress::new(&pcq);
+        let (egress, _ready) = Egress::new(pcq);
+        let (events, _rx) = mpsc::channel(8);
+        let handle = tokio::spawn(stream_task_with_idle(
+            Box::new(socket),
+            receiver,
+            1024,
+            Duration::from_millis(80),
+            context(7, egress, events, None, false),
+        ));
+        let vfd = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("stream harus selesai setelah idle")
+            .expect("join task");
+        assert_eq!(vfd, 7);
+    }
+
+    #[tokio::test]
+    async fn write_terblokir_menutup_stream_setelah_timeout() {
+        let (socket, _peer) = tokio::io::duplex(16);
+        let pcq = PcqConfig::default();
+        let (ingress, receiver) = Ingress::new(&pcq);
+        let (egress, _ready) = Egress::new(pcq);
+        let (events, _rx) = mpsc::channel(8);
+        let handle = tokio::spawn(stream_task_with_idle(
+            Box::new(socket),
+            receiver,
+            1024,
+            Duration::from_millis(80),
+            context(11, egress, events, None, false),
+        ));
+        assert!(ingress.try_push(vec![0xaa_u8; 1024]));
+        let vfd = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("stream harus selesai setelah write timeout")
+            .expect("join task");
+        assert_eq!(vfd, 11);
+    }
+
+    #[tokio::test]
+    async fn aktivitas_socket_menunda_idle_timeout() {
+        let (socket, mut peer) = tokio::io::duplex(1024);
+        let pcq = PcqConfig::default();
+        let (_ingress, receiver) = Ingress::new(&pcq);
+        let (egress, _ready) = Egress::new(pcq);
+        let (events, _rx) = mpsc::channel(8);
+        let mut handle = tokio::spawn(stream_task_with_idle(
+            Box::new(socket),
+            receiver,
+            1024,
+            Duration::from_secs(1),
+            context(3, egress, events, None, false),
+        ));
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            peer.write_all(b"x").await.expect("tulis data ke stream");
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut handle)
+                .await
+                .is_err(),
+            "stream tidak boleh ditutup selama masih ada aktivitas"
+        );
+        let vfd = tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("stream harus ditutup setelah aktivitas berhenti")
+            .expect("join task");
+        assert_eq!(vfd, 3);
+    }
+
+    #[tokio::test]
+    async fn jendela_keluar_menahan_data_sampai_ack() {
+        let (socket, mut peer) = tokio::io::duplex(1024);
+        let pcq = PcqConfig::default();
+        let (_ingress, receiver) = Ingress::new(&pcq);
+        let (egress, mut ready) = Egress::new(pcq);
+        let (events, _rx) = mpsc::channel(8);
+        let window = OutboundWindow::new();
+        window.on_ack(0);
+        window.on_win_size(4);
+        peer.write_all(b"abcdef")
+            .await
+            .expect("tulis data uji ke socket");
+        let handle = tokio::spawn(stream_task_with_idle(
+            Box::new(socket),
+            receiver,
+            64,
+            Duration::from_secs(5),
+            context(
+                5,
+                Arc::clone(&egress),
+                events,
+                Some(Arc::clone(&window)),
+                true,
+            ),
+        ));
+        let token = tokio::time::timeout(Duration::from_secs(2), ready.recv())
+            .await
+            .expect("ready pertama")
+            .expect("vfd");
+        assert_eq!(token, 5);
+        assert_eq!(egress.pop(5).expect("frame pertama"), b"abcd");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), ready.recv())
+                .await
+                .is_err(),
+            "sisa byte harus menunggu ack"
+        );
+        window.on_ack(4);
+        let token = tokio::time::timeout(Duration::from_secs(2), ready.recv())
+            .await
+            .expect("ready kedua")
+            .expect("vfd");
+        assert_eq!(token, 5);
+        assert_eq!(egress.pop(5).expect("frame kedua"), b"ef");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_use_ack_mengirim_ack_setelah_tulis_socket() {
+        let (socket, mut peer) = tokio::io::duplex(1024);
+        let pcq = PcqConfig::default();
+        let (ingress, receiver) = Ingress::new(&pcq);
+        let (egress, _ready) = Egress::new(pcq);
+        let (events, mut rx) = mpsc::channel(8);
+        let handle = tokio::spawn(stream_task_with_idle(
+            Box::new(socket),
+            receiver,
+            1024,
+            Duration::from_secs(5),
+            context(21, egress, events, None, true),
+        ));
+        assert!(ingress.try_push(b"halo".to_vec()));
+        let mut read = [0_u8; 4];
+        tokio::io::AsyncReadExt::read_exact(&mut peer, &mut read)
+            .await
+            .expect("baca data");
+        assert_eq!(&read, b"halo");
+        let mut saw_up_1b = false;
+        let mut saw_ack = false;
+        for _ in 0..4 {
+            let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("event ack")
+                .expect("kanal hidup");
+            match event {
+                SessionEvent::Timeline { vfd, point }
+                    if vfd == 21 && point.kind == TimelineKind::Up1b =>
+                {
+                    saw_up_1b = true;
+                }
+                SessionEvent::Ack { vfd, ack } => {
+                    assert_eq!(vfd, 21);
+                    assert_eq!(ack, 4);
+                    saw_ack = true;
+                    break;
+                }
+                _ => panic!("event tidak terduga"),
+            }
+        }
+        assert!(saw_up_1b, "event up_1b harus tercatat");
+        assert!(saw_ack, "event ack harus terkirim");
+        handle.abort();
+    }
+}

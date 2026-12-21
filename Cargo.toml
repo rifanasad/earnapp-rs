@@ -1,0 +1,100 @@
+[package]
+name = "earnapp-rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+description = "Klien peer EarnApp/Bright Data clean-room foreground untuk Android/Termux"
+
+[lib]
+name = "earnappd"
+path = "src/lib.rs"
+
+[features]
+default = []
+mock = ["dep:rcgen"]
+
+[[bin]]
+name = "earnappd"
+path = "src/main.rs"
+
+[[bin]]
+name = "earnappd-mock"
+path = "src/bin/mock/main.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "cli_offline"
+path = "tests/cli_offline.rs"
+
+[[test]]
+name = "cli_state"
+path = "tests/cli_state.rs"
+
+[[test]]
+name = "e2e_happy"
+path = "tests/e2e_happy.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "e2e_direct"
+path = "tests/e2e_direct.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "e2e_proxy"
+path = "tests/e2e_proxy.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "e2e_lifecycle"
+path = "tests/e2e_lifecycle.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "e2e_dataplane"
+path = "tests/e2e_dataplane.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "e2e_pool"
+path = "tests/e2e_pool.rs"
+required-features = ["mock"]
+
+[dependencies]
+clap = { version = "4.5", default-features = false, features = ["derive", "env", "std", "help", "usage", "error-context", "suggestions"] }
+base64 = "0.22"
+fastrand = "2.3"
+fs4 = { version = "1", default-features = false, features = ["sync"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.3"
+rcgen = { version = "=0.14.12", optional = true }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync", "net", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
+webpki-roots = "0.26"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+incremental = false

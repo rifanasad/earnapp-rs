@@ -1,0 +1,82 @@
+name: android
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NDK_VERSION: 27.2.12479018
+  EARNAPPD_BUILD_COMMIT: ${{ github.sha }}
+
+jobs:
+  aarch64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.93.0
+          targets: aarch64-linux-android
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: platform-tools
+      - name: Pasang Android NDK
+        run: sdkmanager --install "ndk;${NDK_VERSION}"
+      - name: Konfigurasi linker Android API 24
+        run: |
+          TOOLCHAIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64"
+          test -x "$TOOLCHAIN/bin/aarch64-linux-android24-clang"
+          {
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOLCHAIN/bin/aarch64-linux-android24-clang"
+            echo "CC_aarch64_linux_android=$TOOLCHAIN/bin/aarch64-linux-android24-clang"
+            echo "AR_aarch64_linux_android=$TOOLCHAIN/bin/llvm-ar"
+          } >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Bangun earnappd dan mock Android
+        run: |
+          cargo generate-lockfile
+          cargo build --locked --release --target aarch64-linux-android --bin earnappd
+          cargo build --locked --release --target aarch64-linux-android --features mock --bin earnappd-mock
+      - name: Audit artefak
+        run: |
+          mkdir -p dist
+          STRIP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          cp target/aarch64-linux-android/release/earnappd dist/earnappd
+          cp target/aarch64-linux-android/release/earnappd-mock dist/earnappd-mock
+          "$STRIP" --strip-all dist/earnappd
+          "$STRIP" --strip-all dist/earnappd-mock
+          chmod 755 dist/earnappd dist/earnappd-mock
+          readelf -l dist/earnappd | tee dist/readelf-program.txt
+          grep -F '/system/bin/linker64' dist/readelf-program.txt
+          readelf -d dist/earnappd | tee dist/readelf-dynamic.txt
+          ! grep -E 'libssl|libcrypto' dist/readelf-dynamic.txt
+          SIZE=$(stat -c %s dist/earnappd)
+          test "$SIZE" -le 2621440
+          MOCK_SIZE=$(stat -c %s dist/earnappd-mock)
+          SHA=$(sha256sum dist/earnappd | cut -d' ' -f1)
+          MOCK_SHA=$(sha256sum dist/earnappd-mock | cut -d' ' -f1)
+          jq -n --arg commit "$GITHUB_SHA" --arg size "$SIZE" --arg sha "$SHA" \
+            --arg mock_size "$MOCK_SIZE" --arg mock_sha "$MOCK_SHA" \
+            '{schema:1,target:"aarch64-linux-android",api:24,commit:$commit,size_bytes:($size|tonumber),sha256:$sha,mock_size_bytes:($mock_size|tonumber),mock_sha256:$mock_sha}' \
+            > dist/build-info.json
+          (cd dist && sha256sum earnappd earnappd-mock > SHA256SUMS)
+          cat dist/build-info.json
+      - name: Unggah artefak Android
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: earnapp-rs-android-${{ github.run_id }}
+          path: |
+            dist/earnappd
+            dist/earnappd-mock
+            dist/build-info.json
+            dist/SHA256SUMS
+            dist/readelf-program.txt
+            dist/readelf-dynamic.txt
+          retention-days: 3
