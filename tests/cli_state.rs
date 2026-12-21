@@ -36,6 +36,11 @@ fn runner_fail_fast_tanpa_node() -> TestResult {
         stderr.contains("node belum terdaftar"),
         format!("stderr: {stderr}"),
     )?;
+    let entries = std::fs::read_dir(dir.path())?.count();
+    ensure(
+        entries == 0,
+        format!("kegagalan tanpa node tidak boleh membuat file/direktori: {entries}"),
+    )?;
     let out = run_cli_args(&cli_args(&dir, &["run", "--dry-run"]), &[])?;
     ensure_exit(&out, 0)?;
     let json = stdout_json(&out)?;
