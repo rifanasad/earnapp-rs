@@ -202,7 +202,8 @@ async fn probe_one(
         outcome.reason = Some("timeout");
         return outcome;
     };
-    let lookup = tokio::time::timeout(budget, geo_lookup(tls, endpoints, &ip.to_string()));
+    let ip_text = ip.to_string();
+    let lookup = tokio::time::timeout(budget, geo_lookup(tls, endpoints, &ip_text));
     let country = match lookup.await {
         Ok(Ok(info)) => {
             outcome.geo_ok = true;
