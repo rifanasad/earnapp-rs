@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{stream, StreamExt};
 use serde::Serialize;
@@ -126,13 +126,18 @@ async fn probe_one(
         outcome.reason = Some("banned");
         return outcome;
     }
+    let deadline = Instant::now() + options.timeout;
     let route = Route::Proxy(candidate.clone());
+    let Some(budget) = remaining(deadline) else {
+        outcome.reason = Some("timeout");
+        return outcome;
+    };
     match Ws::connect(
         &route,
         &endpoints.control,
         WsRole::Control,
         tls,
-        options.timeout,
+        budget,
     )
     .await
     {
@@ -153,7 +158,11 @@ async fn probe_one(
             return outcome;
         }
     }
-    match tcp::connect(&route, &endpoints.echo, options.timeout).await {
+    let Some(budget) = remaining(deadline) else {
+        outcome.reason = Some("timeout");
+        return outcome;
+    };
+    match tcp::connect(&route, &endpoints.echo, budget).await {
         Ok(stream) => {
             outcome.data_plane_ok = true;
             drop(stream);
@@ -171,14 +180,20 @@ async fn probe_one(
             return outcome;
         }
     }
-    let resolved = resolve_host(&candidate).await;
+    let resolved = resolve_host(&candidate, deadline).await;
     let test_mode = endpoints.test_mode;
     // IP exit yang benar-benar dipakai saat menuju target (bukan sekadar host
     // proxy): penting untuk proxy gateway/lokal yang egress-nya berbeda.
     let observed = if test_mode {
         None
     } else {
-        observed_exit_ip(&candidate, tls, options.timeout, logger).await
+        match observed_exit_ip(&candidate, tls, deadline, logger).await {
+            Ok(observed) => observed,
+            Err(reason) => {
+                outcome.reason = Some(reason);
+                return outcome;
+            }
+        }
     };
     let ip = match select_exit_ip(resolved, observed, options.allow_local_proxy, test_mode) {
         Ok(ip) => ip,
@@ -191,12 +206,17 @@ async fn probe_one(
     // harus lolos kebijakan negara (`--single-ip`). Flag kualitas IP (`hosting`/
     // `proxy`/`vpn`/`tor`/`relay`) tidak menolak di klien; keputusan akhir tetap
     // di gerbang server EarnApp.
-    let country = match geo_lookup(tls, endpoints, &ip.to_string()).await {
-        Ok(info) => {
+    let Some(budget) = remaining(deadline) else {
+        outcome.reason = Some("timeout");
+        return outcome;
+    };
+    let lookup = tokio::time::timeout(budget, geo_lookup(tls, endpoints, &ip.to_string()));
+    let country = match lookup.await {
+        Ok(Ok(info)) => {
             outcome.geo_ok = true;
             info.country
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             logger.debug(
                 "probe",
                 "geo proxy gagal",
@@ -206,6 +226,10 @@ async fn probe_one(
                 ],
             );
             outcome.reason = Some("geo");
+            return outcome;
+        }
+        Err(_) => {
+            outcome.reason = Some("timeout");
             return outcome;
         }
     };
@@ -230,6 +254,30 @@ async fn probe_one(
     outcome
 }
 
+fn remaining(deadline: Instant) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        None
+    } else {
+        Some(left)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EchoParse {
+    Ipv4(Ipv4Addr),
+    Ipv6,
+    Invalid,
+}
+
+fn parse_echo_ip(text: &str) -> EchoParse {
+    match text.trim().parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => EchoParse::Ipv4(ip),
+        Ok(IpAddr::V6(_)) => EchoParse::Ipv6,
+        Err(_) => EchoParse::Invalid,
+    }
+}
+
 /// Layanan echo IPv4 polos yang dicoba berurutan untuk observasi exit nyata.
 /// Rantai ini meningkatkan ketahanan observasi tanpa melemahkan verifikasi:
 /// IP yang dikembalikan selalu IP publik sebenarnya yang dipakai proxy.
@@ -238,10 +286,13 @@ const EXIT_ECHO_TARGETS: [&str; 3] = ["api.ipify.org", "ifconfig.me", "icanhazip
 async fn observed_exit_ip(
     candidate: &ProxyCandidate,
     tls: &TlsConfig,
-    limit: Duration,
+    deadline: Instant,
     logger: &Logger,
-) -> Option<Ipv4Addr> {
+) -> std::result::Result<Option<Ipv4Addr>, &'static str> {
     for host in EXIT_ECHO_TARGETS {
+        let Some(limit) = remaining(deadline) else {
+            return Err("timeout");
+        };
         let request = Request {
             method: Method::Get,
             target: Target::new(host, 443, host),
@@ -292,22 +343,36 @@ async fn observed_exit_ip(
                 continue;
             }
         };
-        match text.trim().parse::<Ipv4Addr>() {
-            Ok(ip) => return Some(ip),
-            Err(error) => {
+        match parse_echo_ip(text) {
+            EchoParse::Ipv4(ip) => return Ok(Some(ip)),
+            EchoParse::Ipv6 => {
                 logger.debug(
                     "probe",
-                    "exit teramati bukan IPv4",
+                    "exit teramati IPv6 tidak didukung",
                     &[
                         ("proxy", candidate.display_safe()),
                         ("host", host.to_string()),
-                        ("error", error.to_string()),
+                    ],
+                );
+                return Err("ipv6_exit");
+            }
+            EchoParse::Invalid => {
+                logger.debug(
+                    "probe",
+                    "exit teramati bukan IP",
+                    &[
+                        ("proxy", candidate.display_safe()),
+                        ("host", host.to_string()),
                     ],
                 );
             }
         }
     }
-    None
+    if remaining(deadline).is_none() {
+        Err("timeout")
+    } else {
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -342,7 +407,7 @@ fn select_exit_ip(
     Err("observed_exit")
 }
 
-async fn resolve_host(candidate: &ProxyCandidate) -> ResolvedHost {
+async fn resolve_host(candidate: &ProxyCandidate, deadline: Instant) -> ResolvedHost {
     if let Ok(ip) = candidate.host.parse::<IpAddr>() {
         return match ip {
             IpAddr::V4(v4) => ResolvedHost {
@@ -359,8 +424,14 @@ async fn resolve_host(candidate: &ProxyCandidate) -> ResolvedHost {
         ipv4: None,
         special: false,
     };
-    let Ok(addresses) = tokio::net::lookup_host((candidate.host.as_str(), candidate.port)).await
-    else {
+    let Some(limit) = remaining(deadline) else {
+        return resolved;
+    };
+    let lookup = tokio::time::timeout(
+        limit,
+        tokio::net::lookup_host((candidate.host.as_str(), candidate.port)),
+    );
+    let Ok(Ok(addresses)) = lookup.await else {
         return resolved;
     };
     for address in addresses {
@@ -423,7 +494,19 @@ fn is_special_ipv6(ip: Ipv6Addr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_special_ip, is_special_ipv6, select_exit_ip, Ipv4Addr, Ipv6Addr, ResolvedHost};
+    use std::collections::BTreeSet;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        is_special_ip, is_special_ipv6, observed_exit_ip, parse_echo_ip, probe_one, remaining,
+        resolve_host, select_exit_ip, EchoParse, Ipv4Addr, Ipv6Addr, ProbeOptions, ResolvedHost,
+    };
+    use crate::cli::TestArgs;
+    use crate::country::CountryPolicy;
+    use crate::obs::{LogFormat, LogLevel, Logger};
+    use crate::proxy::{ProxyCandidate, ProxyScheme};
+    use crate::runtime::Endpoints;
+    use crate::transport::tls::TlsConfig;
 
     fn ip(teks: &str) -> Ipv4Addr {
         teks.parse().expect("ipv4")
@@ -540,6 +623,73 @@ mod tests {
             Err("observed_exit")
         );
         assert_eq!(select_exit_ip(TANPA_HOST, None, true, true), Err("resolve"));
+    }
+
+    fn kandidat_probe() -> ProxyCandidate {
+        ProxyCandidate {
+            scheme: ProxyScheme::Http,
+            host: "192.0.2.1".to_owned(),
+            port: 8080,
+            credentials: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_one_tanpa_sisa_waktu_langsung_timeout() {
+        let options = ProbeOptions {
+            concurrency: 1,
+            timeout: Duration::ZERO,
+            allow_local_proxy: true,
+        };
+        let tls = TlsConfig::new(None).expect("tls");
+        let endpoints = Endpoints::from_test(&TestArgs::default(), true).expect("endpoints");
+        let policy = CountryPolicy::new(None).expect("policy");
+        let logger = Logger::new(LogLevel::Error, LogFormat::Text);
+        let banned = BTreeSet::new();
+        let outcome = probe_one(
+            kandidat_probe(),
+            &banned,
+            &tls,
+            &endpoints,
+            &policy,
+            options,
+            &logger,
+        )
+        .await;
+        assert_eq!(outcome.reason, Some("timeout"));
+        assert!(!outcome.control_ok);
+        assert!(!outcome.data_plane_ok);
+        assert!(!outcome.geo_ok);
+        assert!(outcome.verified.is_none());
+    }
+
+    #[tokio::test]
+    async fn observasi_exit_menghormati_deadline_dan_menolak_ipv6() {
+        let tls = TlsConfig::new(None).expect("tls");
+        let logger = Logger::new(LogLevel::Error, LogFormat::Text);
+        let observed = observed_exit_ip(&kandidat_probe(), &tls, Instant::now(), &logger).await;
+        assert_eq!(observed, Err("timeout"));
+        assert_eq!(
+            parse_echo_ip("203.0.113.10\n"),
+            EchoParse::Ipv4("203.0.113.10".parse().expect("ipv4"))
+        );
+        assert_eq!(parse_echo_ip("2001:4860:4860::8888\n"), EchoParse::Ipv6);
+        assert_eq!(parse_echo_ip("bukan-ip"), EchoParse::Invalid);
+        assert!(remaining(Instant::now() + Duration::from_secs(5)).is_some());
+        assert!(remaining(Instant::now()).is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_host_menghormati_deadline() {
+        let candidate = ProxyCandidate {
+            scheme: ProxyScheme::Http,
+            host: "contoh.invalid".to_owned(),
+            port: 8080,
+            credentials: None,
+        };
+        let resolved = resolve_host(&candidate, Instant::now()).await;
+        assert!(resolved.ipv4.is_none());
+        assert!(!resolved.special);
     }
 
     #[test]
