@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use crate::country::CountryPolicy;
 use crate::data::DataDir;
 use crate::obs::Logger;
-use crate::pool::discover;
+use crate::pool::{discover, VerifiedExit};
 use crate::pool_manager::PoolManager;
 use crate::pool_probe::{probe_all, ProbeOptions};
 use crate::proxy::{ProxyCandidate, ProxyScheme};
@@ -109,11 +109,13 @@ async fn refresh(config: &MaintainerConfig, cursor: &mut usize) {
             return;
         }
     };
+    let banned = discovery.banned.clone();
     let mut candidates = config
         .pool
         .exits()
         .await
         .into_iter()
+        .filter(|exit| !banned.contains(&exit.candidate.endpoint()))
         .map(|exit| exit.candidate)
         .collect::<Vec<_>>();
     candidates.append(&mut discovery.batch.candidates);
@@ -166,7 +168,33 @@ async fn refresh(config: &MaintainerConfig, cursor: &mut usize) {
         );
         return;
     }
-    config.pool.replace_exits(verified).await;
+    let existing = config
+        .pool
+        .exits()
+        .await
+        .into_iter()
+        .filter(|exit| !banned.contains(&exit.candidate.endpoint()))
+        .collect::<Vec<_>>();
+    let merged = merge_exits(existing, verified);
+    config.pool.replace_exits(merged).await;
+}
+
+/// Gabungkan exit lama dengan hasil probe baru. Exit lama di luar jendela probe
+/// tetap dipertahankan; metadata hasil verifikasi terbaru menimpa entri lama untuk
+/// endpoint yang sama.
+fn merge_exits(existing: Vec<VerifiedExit>, verified: Vec<VerifiedExit>) -> Vec<VerifiedExit> {
+    let mut merged: Vec<VerifiedExit> = Vec::new();
+    let mut positions: HashMap<String, usize> = HashMap::new();
+    for exit in existing.into_iter().chain(verified) {
+        let key = candidate_key(&exit.candidate);
+        if let Some(&position) = positions.get(&key) {
+            merged[position] = exit;
+        } else {
+            positions.insert(key, merged.len());
+            merged.push(exit);
+        }
+    }
+    merged
 }
 
 fn candidate_key(candidate: &ProxyCandidate) -> String {
@@ -181,7 +209,10 @@ fn candidate_key(candidate: &ProxyCandidate) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{candidate_limit, rotated_window};
+    use std::net::Ipv4Addr;
+
+    use super::{candidate_limit, merge_exits, rotated_window};
+    use crate::pool::VerifiedExit;
     use crate::proxy::{ProxyCandidate, ProxyScheme};
 
     fn kandidat(jumlah: usize) -> Vec<ProxyCandidate> {
@@ -242,5 +273,53 @@ mod tests {
         let mut cursor = 5;
         assert!(rotated_window(Vec::new(), 4, &mut cursor).is_empty());
         assert_eq!(cursor, 0);
+    }
+
+    fn exit_terverifikasi(port: u16, negara: &str, ip: &str) -> VerifiedExit {
+        VerifiedExit {
+            candidate: ProxyCandidate {
+                scheme: ProxyScheme::Http,
+                host: "192.0.2.10".to_owned(),
+                port,
+                credentials: None,
+            },
+            country: negara.parse().expect("negara"),
+            ip: ip.parse::<Ipv4Addr>().expect("ip"),
+        }
+    }
+
+    #[test]
+    fn merge_exits_mempertahankan_exit_lama_di_luar_jendela() {
+        let existing = vec![
+            exit_terverifikasi(8001, "DE", "203.0.113.1"),
+            exit_terverifikasi(8002, "DE", "203.0.113.2"),
+        ];
+        let verified = vec![
+            exit_terverifikasi(8002, "US", "198.51.100.2"),
+            exit_terverifikasi(8003, "US", "198.51.100.3"),
+        ];
+        let merged = merge_exits(existing, verified);
+        let ports: Vec<u16> = merged.iter().map(|exit| exit.candidate.port).collect();
+        assert_eq!(ports, [8001, 8002, 8003]);
+        assert_eq!(merged[0].country.as_str(), "DE");
+        assert_eq!(merged[1].country.as_str(), "US");
+        assert_eq!(merged[1].ip, "198.51.100.2".parse::<Ipv4Addr>().expect("ip"));
+        assert_eq!(merged[2].country.as_str(), "US");
+    }
+
+    #[test]
+    fn merge_exits_dedupe_endpoint_dan_scheme_berbeda() {
+        let mut socks = exit_terverifikasi(8001, "DE", "203.0.113.1");
+        socks.candidate.scheme = ProxyScheme::Socks5;
+        let existing = vec![exit_terverifikasi(8001, "DE", "203.0.113.1")];
+        let verified = vec![
+            exit_terverifikasi(8001, "US", "198.51.100.1"),
+            socks,
+        ];
+        let merged = merge_exits(existing, verified);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].candidate.scheme, ProxyScheme::Http);
+        assert_eq!(merged[0].country.as_str(), "US");
+        assert_eq!(merged[1].candidate.scheme, ProxyScheme::Socks5);
     }
 }
