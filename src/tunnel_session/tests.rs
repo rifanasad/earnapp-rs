@@ -440,9 +440,7 @@ async fn dns_dilacak_dalam_task_kontrol_dan_dibatasi() {
     assert_eq!(session.control_tasks.len(), 1);
     session.dns_permits = Arc::new(Semaphore::new(0));
     let reply = session
-        .handle_text(
-            r#"{"type":"ipc_call","cmd":"dns","cookie":9,"msg":{"domain":"example.com"}}"#,
-        )
+        .handle_text(r#"{"type":"ipc_call","cmd":"dns","cookie":9,"msg":{"domain":"example.com"}}"#)
         .expect("balasan dns")
         .expect("reply langsung");
     assert!(reply.contains(r#""err":"DNS failed""#));

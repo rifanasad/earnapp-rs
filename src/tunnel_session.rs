@@ -271,7 +271,10 @@ impl Session {
                 self.logger.debug(
                     "tunnel",
                     "agent ipc detail",
-                    &[("cmd", request.cmd.clone()), ("msg", request.msg.to_string())],
+                    &[
+                        ("cmd", request.cmd.clone()),
+                        ("msg", request.msg.to_string()),
+                    ],
                 );
             }
         }
