@@ -362,6 +362,37 @@ async fn frame_pertama_use_ack_mengumumkan_win_size_sekali() {
 }
 
 #[tokio::test]
+async fn frame_owned_dipakai_ulang_dan_mengumumkan_win_size() {
+    let mut session = session_uji();
+    let (socket, mut peer) = tokio::io::duplex(1024);
+    session.attach_tcp(
+        4,
+        Box::new(socket),
+        true,
+        1_572_864,
+        TimelineState::new(Vec::new()),
+    );
+    session.handle_binary_owned(MuxFrame::encode(4, b"halo"));
+    assert_eq!(
+        session.outbox.pop_front().as_deref(),
+        Some(r#"{"vfd":4,"win_size":1572864}"#)
+    );
+    let mut read = [0_u8; 4];
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        tokio::io::AsyncReadExt::read_exact(&mut peer, &mut read),
+    )
+    .await
+    .expect("baca payload owned")
+    .expect("data");
+    assert_eq!(&read, b"halo");
+    session.handle_binary_owned(MuxFrame::encode(4, b"hai"));
+    assert!(session.outbox.is_empty());
+    session.handle_binary_owned(vec![0; 7]);
+    assert!(session.outbox.is_empty());
+}
+
+#[tokio::test]
 async fn fin_peer_menutup_stream_dan_mengirim_destroy() {
     let mut session = session_uji();
     let (socket, _peer) = tokio::io::duplex(1024);

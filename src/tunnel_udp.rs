@@ -183,6 +183,7 @@ mod tests {
     use super::{connect, encode_datagram, udp_task, DatagramBuffer, PENDING_COMPACT_MIN};
     use crate::node_state::WorkerActivity;
     use crate::obs::{LogFormat, LogLevel, Logger};
+    use crate::proto::mux::MuxFrame;
     use crate::tunnel_egress::Egress;
     use crate::tunnel_queue::{Ingress, PcqConfig};
     use crate::tunnel_session::SessionEvent;
@@ -194,7 +195,8 @@ mod tests {
     }
 
     fn pop_payload(egress: &Egress, vfd: u32) -> Vec<u8> {
-        egress.pop(vfd).expect("frame")
+        let encoded = egress.pop(vfd).expect("frame");
+        MuxFrame::decode(&encoded).expect("mux frame").payload
     }
 
     fn context(

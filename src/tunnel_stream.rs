@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 
 use crate::node_state::WorkerActivity;
 use crate::obs::Logger;
+use crate::proto::mux::MuxFrame;
 use crate::transport::BoxStream;
 use crate::tunnel_egress::Egress;
 use crate::tunnel_flow::{now_ms, OutboundWindow, TimelinePoint, TrafficTracker};
@@ -58,7 +59,7 @@ pub(crate) async fn push_outbound(
     vfd: u32,
 ) -> bool {
     let Some(window) = window else {
-        return egress.push(vfd, bytes.to_vec()).await;
+        return egress.push(vfd, MuxFrame::encode(vfd, bytes)).await;
     };
     let mut offset = 0_usize;
     while offset < bytes.len() {
@@ -71,7 +72,8 @@ pub(crate) async fn push_outbound(
             }
             Some(taken) => {
                 let end = offset.saturating_add(taken);
-                if !egress.push(vfd, bytes[offset..end].to_vec()).await {
+                let frame = MuxFrame::encode(vfd, &bytes[offset..end]);
+                if !egress.push(vfd, frame).await {
                     return false;
                 }
                 offset = end;
@@ -217,10 +219,16 @@ mod tests {
     use super::{stream_task_with_idle, StreamContext};
     use crate::node_state::WorkerActivity;
     use crate::obs::{LogFormat, LogLevel, Logger};
+    use crate::proto::mux::MuxFrame;
     use crate::tunnel_egress::Egress;
     use crate::tunnel_flow::{OutboundWindow, TimelineKind};
     use crate::tunnel_queue::{Ingress, PcqConfig};
     use crate::tunnel_session::SessionEvent;
+
+    fn pop_payload(egress: &Egress, vfd: u32) -> Vec<u8> {
+        let encoded = egress.pop(vfd).expect("frame");
+        MuxFrame::decode(&encoded).expect("mux frame").payload
+    }
 
     fn context(
         vfd: u32,
@@ -345,7 +353,7 @@ mod tests {
             .expect("ready pertama")
             .expect("vfd");
         assert_eq!(token, 5);
-        assert_eq!(egress.pop(5).expect("frame pertama"), b"abcd");
+        assert_eq!(pop_payload(&egress, 5), b"abcd");
         assert!(
             tokio::time::timeout(Duration::from_millis(80), ready.recv())
                 .await
@@ -358,7 +366,7 @@ mod tests {
             .expect("ready kedua")
             .expect("vfd");
         assert_eq!(token, 5);
-        assert_eq!(egress.pop(5).expect("frame kedua"), b"ef");
+        assert_eq!(pop_payload(&egress, 5), b"ef");
         handle.abort();
     }
 
@@ -439,7 +447,7 @@ mod tests {
             .expect("ready pertama")
             .expect("vfd");
         assert_eq!(token, 5);
-        assert_eq!(egress.pop(5).expect("frame pertama"), b"abcd");
+        assert_eq!(pop_payload(&egress, 5), b"abcd");
         assert!(ingress.try_push(b"halo".to_vec()));
         let mut read = [0_u8; 4];
         tokio::time::timeout(
@@ -473,7 +481,7 @@ mod tests {
             .expect("ready kedua")
             .expect("vfd");
         assert_eq!(token, 5);
-        assert_eq!(egress.pop(5).expect("frame kedua"), b"ef");
+        assert_eq!(pop_payload(&egress, 5), b"ef");
         handle.abort();
     }
 
@@ -501,7 +509,7 @@ mod tests {
             .expect("arah baca tidak boleh terblokir oleh tulis target")
             .expect("vfd");
         assert_eq!(token, 31);
-        assert_eq!(egress.pop(31).expect("data keluar"), b"hai");
+        assert_eq!(pop_payload(&egress, 31), b"hai");
         handle.abort();
     }
 }

@@ -492,11 +492,26 @@ impl Session {
     /// Memproses frame biner tanpa menunggu. Bila antrean stream penuh, stream
     /// tersebut ditutup agar tunnel tetap melayani koneksi lain; frame `fin` dan
     /// `tun_destroy` masuk `outbox` untuk di-flush oleh loop tunnel.
+    #[cfg(test)]
     pub fn handle_binary(&mut self, bytes: &[u8]) {
         self.activity.touch();
         let Some(frame) = MuxFrame::decode(bytes) else {
             return;
         };
+        self.dispatch_binary(frame);
+    }
+
+    /// Varian pemilik buffer untuk jalur WS: payload memakai ulang alokasi
+    /// frame sehingga tidak ada salinan payload kedua.
+    pub fn handle_binary_owned(&mut self, bytes: Vec<u8>) {
+        self.activity.touch();
+        let Some(frame) = MuxFrame::decode_owned(bytes) else {
+            return;
+        };
+        self.dispatch_binary(frame);
+    }
+
+    fn dispatch_binary(&mut self, frame: MuxFrame) {
         let vfd = frame.vfd;
         let announce = match self.streams.get_mut(&vfd) {
             Some(stream) => {

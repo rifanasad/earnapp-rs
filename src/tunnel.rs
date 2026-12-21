@@ -8,7 +8,6 @@ use crate::error::{AppError, Result};
 use crate::node_state::{RelayStats, WorkerActivity};
 use crate::obs::Logger;
 use crate::pool_manager::PoolManager;
-use crate::proto::mux::MuxFrame;
 use crate::proto::status::Thresholds;
 use crate::transport::tls::TlsConfig;
 use crate::transport::ws::{Ws, WsEvent, WsRole};
@@ -80,7 +79,7 @@ async fn run_inner(config: &TunnelConfig) -> Result<()> {
                         }
                     }
                     Some(WsEvent::Binary(bytes)) => {
-                        session.handle_binary(&bytes);
+                        session.handle_binary_owned(bytes);
                         session.flush_outbox(&mut ws).await?;
                     }
                     Some(WsEvent::Close(_)) | None => break,
@@ -89,10 +88,8 @@ async fn run_inner(config: &TunnelConfig) -> Result<()> {
             }
             token = ready.recv() => {
                 let Some(vfd) = token else { break };
-                if let Some(payload) = egress.pop(vfd) {
-                    let mut encoded = Vec::with_capacity(payload.len().saturating_add(8));
-                    MuxFrame::encode_into(vfd, &payload, &mut encoded);
-                    ws.send_binary(encoded).await.map_err(runtime)?;
+                if let Some(frame) = egress.pop(vfd) {
+                    ws.send_binary(frame).await.map_err(runtime)?;
                 }
             }
             event = event_rx.recv() => {
