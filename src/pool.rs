@@ -86,11 +86,15 @@ pub async fn discover(
         let content = std::fs::read_to_string(banned_path)?;
         discovery.banned = active_bans(&content, epoch_ms());
     }
+    let banned = &discovery.banned;
     let mut seen = HashSet::new();
-    discovery.batch.candidates = candidates
+    let filtered = candidates
         .into_iter()
-        .filter(|candidate| seen.insert(candidate_key(candidate)))
+        .filter(|candidate| {
+            !banned.contains(&candidate.endpoint()) && seen.insert(candidate_key(candidate))
+        })
         .collect();
+    discovery.batch.candidates = filtered;
     Ok(discovery)
 }
 
@@ -206,8 +210,14 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::{
-        active_bans, ban, parse_ban_line, DataDir, ProxyCandidate, ProxyScheme, VerifiedExit,
+        active_bans, ban, discover, parse_ban_line, DataDir, ProxyCandidate, ProxyScheme,
+        VerifiedExit,
     };
+    use crate::cli::TestArgs;
+    use crate::country::CountryPolicy;
+    use crate::obs::{LogFormat, LogLevel, Logger};
+    use crate::runtime::Endpoints;
+    use crate::transport::tls::TlsConfig;
 
     const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -290,6 +300,45 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines.contains(&"192.0.2.1:80"));
         assert!(lines.iter().any(|line| line.starts_with("192.0.2.3:80#")));
+        std::fs::remove_dir_all(dir.root()).expect("cleanup");
+    }
+    #[tokio::test]
+    async fn discover_menyaring_banned_sebelum_batas_kandidat() {
+        let dir = temporary_dir();
+        dir.ensure().expect("ensure data dir");
+        let proxy_file = dir.root().join("proxies.txt");
+        std::fs::write(
+            &proxy_file,
+            "http://192.0.2.1:8080\nhttp://192.0.2.2:8081\nhttp://192.0.2.3:8082\n\
+             http://192.0.2.4:8083\nhttp://192.0.2.5:8084\nhttp://192.0.2.6:8085\n",
+        )
+        .expect("tulis proxy file");
+        std::fs::write(
+            dir.root().join("proxies_banned.txt"),
+            "192.0.2.1:8080\n192.0.2.2:8081\n192.0.2.3:8082\n",
+        )
+        .expect("tulis banned");
+        let endpoints = Endpoints::from_test(&TestArgs::default(), true).expect("endpoints");
+        let tls = TlsConfig::new(None).expect("tls");
+        let policy = CountryPolicy::new(None).expect("policy");
+        let logger = Logger::new(LogLevel::Error, LogFormat::Text);
+        let discovery = discover(
+            &dir,
+            Some(&proxy_file),
+            false,
+            &tls,
+            &endpoints,
+            &policy,
+            &logger,
+        )
+        .await
+        .expect("discover");
+        assert_eq!(discovery.batch.candidates.len(), 3);
+        assert_eq!(discovery.batch.candidates[0].host, "192.0.2.4");
+        assert_eq!(discovery.batch.candidates[2].host, "192.0.2.6");
+        let mut limit_satu = discovery.batch.candidates.clone();
+        limit_satu.truncate(1);
+        assert_eq!(limit_satu[0].host, "192.0.2.4");
         std::fs::remove_dir_all(dir.root()).expect("cleanup");
     }
 }
