@@ -695,5 +695,4 @@ mod tests {
         assert_eq!(meta.registered.len(), 16);
         std::fs::remove_dir_all(dir.root()).expect("cleanup");
     }
-
 }
