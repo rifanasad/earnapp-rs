@@ -302,6 +302,7 @@ mod tests {
         assert!(lines.iter().any(|line| line.starts_with("192.0.2.3:80#")));
         std::fs::remove_dir_all(dir.root()).expect("cleanup");
     }
+
     #[tokio::test]
     async fn discover_menyaring_banned_sebelum_batas_kandidat() {
         let dir = temporary_dir();

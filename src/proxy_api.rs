@@ -330,7 +330,10 @@ fn push_unique(
 }
 
 fn array_field<'a>(document: &'a Value, name: &str) -> Option<&'a [Value]> {
-    document.get(name).and_then(Value::as_array).map(Vec::as_slice)
+    document
+        .get(name)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
 }
 
 fn string_field(item: &Value, names: &[&str]) -> Option<String> {
@@ -568,8 +571,8 @@ mod tests {
         assert!(parse_source(SourceKind::Tiprouter, "bukan json", &policy).is_err());
         assert!(parse_source(SourceKind::Tiprouter, r#"{"data":[]}"#, &policy).is_err());
         assert!(parse_source(SourceKind::Hproxy, r#"{"items":[]}"#, &policy).is_err());
-        let empty = parse_source(SourceKind::Imtaqin, r#"{"proxies":[]}"#, &policy)
-            .expect("skema valid");
+        let empty =
+            parse_source(SourceKind::Imtaqin, r#"{"proxies":[]}"#, &policy).expect("skema valid");
         assert!(empty.is_empty());
         let base = Instant::now();
         assert!(cache_fresh(base, base + Duration::from_secs(119), 0));
