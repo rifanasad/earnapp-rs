@@ -31,6 +31,7 @@ pub struct PoolManager {
     connect_gap: Duration,
     failure_window: Duration,
     state: Mutex<PoolState>,
+    connect_gate: Mutex<()>,
     shared_watch: watch::Sender<VerifiedExit>,
 }
 
@@ -71,6 +72,7 @@ impl PoolManager {
                 failures: VecDeque::new(),
                 last_connect: None,
             }),
+            connect_gate: Mutex::new(()),
             shared_watch,
         })
     }
@@ -105,14 +107,17 @@ impl PoolManager {
         if !self.shared {
             return;
         }
-        let mut state = self.state.lock().await;
-        if let Some(last) = state.last_connect {
+        // Gate khusus serialisasi connect; lock state dilepas sebelum sleep agar
+        // operasi state lain (decline/failover/current_exit) tidak ikut tertahan.
+        let _gate = self.connect_gate.lock().await;
+        let last = self.state.lock().await.last_connect;
+        if let Some(last) = last {
             let wait = self.connect_gap.saturating_sub(last.elapsed());
             if !wait.is_zero() {
                 tokio::time::sleep(wait).await;
             }
         }
-        state.last_connect = Some(Instant::now());
+        self.state.lock().await.last_connect = Some(Instant::now());
     }
 
     /// Bukti data-plane mempertahankan exit selama 300 s dan membersihkan riwayat gagal.

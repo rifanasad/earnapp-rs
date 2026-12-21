@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::PoolManager;
@@ -182,6 +183,35 @@ async fn connect_shared_diserialkan_dengan_gap() {
     let started = Instant::now();
     manager.before_connect().await;
     assert!(started.elapsed() >= Duration::from_millis(15));
+}
+
+#[tokio::test]
+async fn state_tidak_tertahan_selama_before_connect_menunggu_gap() {
+    let manager = Arc::new(
+        PoolManager::new(
+            vec![exit(8001), exit(8002)],
+            exit(8001),
+            true,
+            false,
+            policy_de(),
+        )
+        .expect("pool"),
+    );
+    manager.before_connect().await;
+    let waiter = tokio::spawn({
+        let manager = Arc::clone(&manager);
+        async move { manager.before_connect().await }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let current = tokio::time::timeout(Duration::from_millis(50), manager.current_exit()).await;
+    assert_eq!(
+        current.expect("state tidak menunggu gap").candidate.port,
+        8001
+    );
+    tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("before_connect kedua selesai")
+        .expect("join");
 }
 
 #[tokio::test]
