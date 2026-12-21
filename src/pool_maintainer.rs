@@ -303,7 +303,10 @@ mod tests {
         assert_eq!(ports, [8001, 8002, 8003]);
         assert_eq!(merged[0].country.as_str(), "DE");
         assert_eq!(merged[1].country.as_str(), "US");
-        assert_eq!(merged[1].ip, "198.51.100.2".parse::<Ipv4Addr>().expect("ip"));
+        assert_eq!(
+            merged[1].ip,
+            "198.51.100.2".parse::<Ipv4Addr>().expect("ip")
+        );
         assert_eq!(merged[2].country.as_str(), "US");
     }
 
@@ -312,10 +315,7 @@ mod tests {
         let mut socks = exit_terverifikasi(8001, "DE", "203.0.113.1");
         socks.candidate.scheme = ProxyScheme::Socks5;
         let existing = vec![exit_terverifikasi(8001, "DE", "203.0.113.1")];
-        let verified = vec![
-            exit_terverifikasi(8001, "US", "198.51.100.1"),
-            socks,
-        ];
+        let verified = vec![exit_terverifikasi(8001, "US", "198.51.100.1"), socks];
         let merged = merge_exits(existing, verified);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].candidate.scheme, ProxyScheme::Http);

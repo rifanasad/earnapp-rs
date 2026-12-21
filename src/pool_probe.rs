@@ -132,15 +132,7 @@ async fn probe_one(
         outcome.reason = Some("timeout");
         return outcome;
     };
-    match Ws::connect(
-        &route,
-        &endpoints.control,
-        WsRole::Control,
-        tls,
-        budget,
-    )
-    .await
-    {
+    match Ws::connect(&route, &endpoints.control, WsRole::Control, tls, budget).await {
         Ok(mut ws) => {
             outcome.control_ok = true;
             let _ = ws.close().await;
