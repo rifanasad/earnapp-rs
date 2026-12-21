@@ -74,6 +74,7 @@ pub async fn connect_from(local: IpAddr, ip: IpAddr, port: u16) -> std::io::Resu
 
 /// Membungkus payload datagram dengan panjang 2 byte big-endian, sesuai
 /// `Udp_encapsulate` resmi (`util/http_capsule.js`).
+#[cfg(test)]
 pub fn encode_datagram(payload: &[u8]) -> Option<Vec<u8>> {
     let length = u16::try_from(payload.len()).ok()?;
     let mut framed = Vec::with_capacity(payload.len() + 2);
