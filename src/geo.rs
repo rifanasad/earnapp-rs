@@ -124,7 +124,11 @@ pub async fn geo_lookup(
     if let Some(info) = cache_get(&ip_text) {
         return Ok(info);
     }
-    let lookup = tokio::time::timeout(GEO_CHAIN_TIMEOUT, lookup_country_chain(tls, &ip_text));
+    let deadline = Instant::now() + GEO_CHAIN_TIMEOUT;
+    let lookup = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        lookup_country_chain(tls, &ip_text, deadline),
+    );
     let outcome = match lookup.await {
         Ok(outcome) => outcome,
         Err(_) => LookupOutcome::Failed(TransportError::Timeout("geo_lookup").to_string()),
@@ -143,10 +147,10 @@ enum LookupOutcome {
     Failed(String),
 }
 
-async fn lookup_country_chain(tls: &TlsConfig, ip: &str) -> LookupOutcome {
+async fn lookup_country_chain(tls: &TlsConfig, ip: &str, deadline: Instant) -> LookupOutcome {
     let mut failures = Vec::new();
     for provider in Provider::ALL {
-        match provider.country(tls, ip).await {
+        match provider.country(tls, ip, deadline).await {
             Ok(info) => return LookupOutcome::Ok(info),
             Err(GeoFailure::Retry(reason)) => {
                 failures.push(format!("{}: {reason}", provider.name()));
@@ -173,7 +177,11 @@ pub async fn geo_country(
     if let Some(hit) = country_cache_get(&ip_text) {
         return Ok(hit);
     }
-    let lookup = tokio::time::timeout(GEO_CHAIN_TIMEOUT, lookup_country(tls, &ip_text));
+    let deadline = Instant::now() + GEO_CHAIN_TIMEOUT;
+    let lookup = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        lookup_country(tls, &ip_text, deadline),
+    );
     let result = match lookup.await {
         Ok(result) => result,
         Err(_) => Err(TransportError::Timeout("geo_country")),
@@ -184,10 +192,14 @@ pub async fn geo_country(
     result
 }
 
-async fn lookup_country(tls: &TlsConfig, ip: &str) -> std::result::Result<GeoInfo, TransportError> {
+async fn lookup_country(
+    tls: &TlsConfig,
+    ip: &str,
+    deadline: Instant,
+) -> std::result::Result<GeoInfo, TransportError> {
     let mut failures = Vec::new();
     for provider in Provider::ALL {
-        match provider.country(tls, ip).await {
+        match provider.country(tls, ip, deadline).await {
             Ok(info) => return Ok(info),
             Err(GeoFailure::Retry(reason)) => {
                 failures.push(format!("{}: {reason}", provider.name()));

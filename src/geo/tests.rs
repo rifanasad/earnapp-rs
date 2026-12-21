@@ -2,8 +2,8 @@ use super::legacy::parse_legacy;
 use std::time::{Duration, Instant};
 
 use super::providers::{
-    parse_checkip, parse_ipinfo, parse_iplogs, parse_proxycheck, parse_whatsmyip, Gate, GateSpec,
-    GeoFailure,
+    acquire, cooldown, parse_checkip, parse_ipinfo, parse_iplogs, parse_proxycheck,
+    parse_whatsmyip, Gate, GateSpec, GeoFailure,
 };
 
 #[test]
@@ -46,6 +46,19 @@ fn ipinfo_membaca_negara_dan_mengabaikan_flag_kualitas() {
     let missing = br#"{"input":"203.0.113.10","data":{"ip":"203.0.113.10"}}"#;
     assert!(matches!(
         parse_ipinfo(missing, "203.0.113.10"),
+        Err(GeoFailure::Retry(_))
+    ));
+    let input_echo = br#"{"input":"203.0.113.10","data":{"country":"DE"}}"#;
+    assert_eq!(
+        parse_ipinfo(input_echo, "203.0.113.10")
+            .expect("echo input")
+            .country
+            .to_string(),
+        "DE"
+    );
+    let no_echo = br#"{"data":{"country":"DE"}}"#;
+    assert!(matches!(
+        parse_ipinfo(no_echo, "203.0.113.10"),
         Err(GeoFailure::Retry(_))
     ));
 }
@@ -206,4 +219,33 @@ fn gate_provider_membatasi_burst_dan_cooldown() {
     assert!(blocked >= Duration::from_secs(29), "blocked={blocked:?}");
     let lifted = after2 + Duration::from_secs(30);
     assert!(gate.take(lifted).is_none());
+}
+
+#[tokio::test]
+async fn acquire_menghormati_deadline_dan_melewati_cooldown() {
+    let spec = GateSpec {
+        name: "uji-deadline",
+        capacity: 1.0,
+        rate_per_sec: 0.1,
+        blocking: true,
+    };
+    assert!(acquire(spec, Instant::now() + Duration::from_secs(5)).await);
+    let started = Instant::now();
+    assert!(!acquire(spec, Instant::now() + Duration::from_millis(20)).await);
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let blocked = GateSpec {
+        name: "uji-cooldown-deadline",
+        capacity: 5.0,
+        rate_per_sec: 1.0,
+        blocking: true,
+    };
+    cooldown(blocked, Duration::from_secs(30));
+    let started = Instant::now();
+    assert!(!acquire(blocked, Instant::now() + Duration::from_secs(15)).await);
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(matches!(
+        Gate::new(blocked, Instant::now()).take(Instant::now()),
+        None
+    ));
 }
