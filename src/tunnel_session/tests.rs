@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::json;
 use tokio::sync::{mpsc, Semaphore};
@@ -394,4 +395,58 @@ fn teks_bukan_envelope_maupun_mux_control_ditolak() {
     assert!(session.handle_text(r#"{"vfd":"x"}"#).is_err());
     assert!(session.handle_text(r#"{"vfd":1,"ack":1}"#).is_ok());
     assert!(session.outbox.is_empty());
+}
+
+#[tokio::test]
+async fn tutup_vfd_membatalkan_task_buka_terlacak() {
+    let mut session = session_uji();
+    let generation = session.register_opening(Some(13), opening(false));
+    let abort = session.control_tasks.spawn(std::future::pending::<()>());
+    if let Some(entry) = session.opening.get_mut(&generation) {
+        entry.abort = Some(abort);
+    }
+    session.close_vfd(13);
+    let joined = tokio::time::timeout(Duration::from_secs(1), session.control_tasks.join_next())
+        .await
+        .expect("task kontrol harus segera dibatalkan")
+        .expect("join handle");
+    let error = joined.expect_err("task dibatalkan");
+    assert!(error.is_cancelled());
+    assert!(session.opening.is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_membatalkan_dan_membersihkan_task_kontrol() {
+    let mut session = session_uji();
+    let generation = session.register_opening(Some(15), opening(false));
+    let abort = session.control_tasks.spawn(std::future::pending::<()>());
+    if let Some(entry) = session.opening.get_mut(&generation) {
+        entry.abort = Some(abort);
+    }
+    let _ = session.control_tasks.spawn(std::future::pending::<()>());
+    session.shutdown().await;
+    assert!(session.control_tasks.is_empty());
+    assert!(session.opening.is_empty());
+}
+
+#[tokio::test]
+async fn dns_dilacak_dalam_task_kontrol_dan_dibatasi() {
+    let mut session = session_uji();
+    assert_eq!(session.control_tasks.len(), 0);
+    let reply = session
+        .handle_text(r#"{"type":"ipc_call","cmd":"dns","cookie":1,"msg":{}}"#)
+        .expect("handle dns");
+    assert!(reply.is_none());
+    assert_eq!(session.control_tasks.len(), 1);
+    session.dns_permits = Arc::new(Semaphore::new(0));
+    let reply = session
+        .handle_text(
+            r#"{"type":"ipc_call","cmd":"dns","cookie":9,"msg":{"domain":"example.com"}}"#,
+        )
+        .expect("balasan dns")
+        .expect("reply langsung");
+    assert!(reply.contains(r#""err":"DNS failed""#));
+    assert_eq!(session.control_tasks.len(), 1);
+    session.shutdown().await;
+    assert!(session.control_tasks.is_empty());
 }

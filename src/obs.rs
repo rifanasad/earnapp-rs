@@ -51,6 +51,11 @@ impl Logger {
         self.write(4, "debug", module, message, fields);
     }
 
+    /// Cek murah sebelum menyusun field debug yang mengalokasikan string.
+    pub fn debug_enabled(&self) -> bool {
+        self.level >= 4
+    }
+
     fn write(&self, level: u8, name: &str, module: &str, message: &str, fields: &[(&str, String)]) {
         if level > self.level {
             return;

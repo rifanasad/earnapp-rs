@@ -135,11 +135,13 @@ async fn stream_task_with_idle(
                     Ok(Ok(())) => {}
                     Ok(Err(_)) => return,
                     Err(_) => {
-                        context.logger.debug(
-                            "tunnel",
-                            "stream ditutup karena write timeout",
-                            &[("vfd", vfd.to_string())],
-                        );
+                        if context.logger.debug_enabled() {
+                            context.logger.debug(
+                                "tunnel",
+                                "stream ditutup karena write timeout",
+                                &[("vfd", vfd.to_string())],
+                            );
+                        }
                         return;
                     }
                 }
@@ -174,29 +176,33 @@ async fn stream_task_with_idle(
                         let remaining = Duration::from_millis(idle_ms.saturating_sub(idle_for));
                         idle.as_mut().reset(tokio::time::Instant::now() + remaining);
                     } else {
-                        context.logger.debug(
-                            "tunnel",
-                            "stream ditutup karena idle",
-                            &[
-                                ("vfd", vfd.to_string()),
-                                ("idle_s", idle_timeout.as_secs().to_string()),
-                            ],
-                        );
+                        if context.logger.debug_enabled() {
+                            context.logger.debug(
+                                "tunnel",
+                                "stream ditutup karena idle",
+                                &[
+                                    ("vfd", vfd.to_string()),
+                                    ("idle_s", idle_timeout.as_secs().to_string()),
+                                ],
+                            );
+                        }
                         break;
                     }
                 }
             }
         }
     }
-    context.logger.debug(
-        "tunnel",
-        "stream selesai",
-        &[
-            ("vfd", vfd.to_string()),
-            ("socket_ke_peer", uploaded.to_string()),
-            ("peer_ke_socket", downloaded.to_string()),
-        ],
-    );
+    if context.logger.debug_enabled() {
+        context.logger.debug(
+            "tunnel",
+            "stream selesai",
+            &[
+                ("vfd", vfd.to_string()),
+                ("socket_ke_peer", uploaded.to_string()),
+                ("peer_ke_socket", downloaded.to_string()),
+            ],
+        );
+    }
     vfd
 }
 
@@ -444,7 +450,6 @@ mod tests {
         .expect("peer harus menerima data walau jendela keluar penuh")
         .expect("baca data");
         assert_eq!(&read, b"halo");
-        let mut saw_ack = false;
         loop {
             let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
                 .await
@@ -453,14 +458,9 @@ mod tests {
             if let SessionEvent::Ack { vfd, ack } = event {
                 assert_eq!(vfd, 5);
                 assert_eq!(ack, 4);
-                saw_ack = true;
                 break;
             }
         }
-        assert!(
-            saw_ack,
-            "ack use_ack harus dikirim walau jendela keluar penuh"
-        );
         assert!(
             tokio::time::timeout(Duration::from_millis(80), ready.recv())
                 .await
@@ -489,7 +489,7 @@ mod tests {
             receiver,
             64,
             Duration::from_secs(5),
-            context(31, egress, events, None, false),
+            context(31, Arc::clone(&egress), events, None, false),
         ));
         assert!(ingress.try_push(vec![0xaa_u8; 1024]));
         tokio::time::sleep(Duration::from_millis(30)).await;

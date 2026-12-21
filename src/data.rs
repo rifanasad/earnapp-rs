@@ -470,7 +470,7 @@ pub fn new_uuid() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{new_uuid, valid_uuid, DataDir, RegBook, RegistrationMeta};
-    use std::sync::{Arc, Mutex as StdMutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn temporary_dir() -> DataDir {

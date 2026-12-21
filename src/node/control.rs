@@ -60,15 +60,17 @@ impl Node {
     ) -> Result<Option<SessionEnd>> {
         let request = Envelope::parse(text.as_bytes())
             .map_err(|error| AppError::Runtime(error.to_string()))?;
-        self.config.logger.debug(
-            "node",
-            "control ipc masuk",
-            &[
-                ("kind", format!("{:?}", request.kind)),
-                ("cmd", request.cmd.clone()),
-                ("cookie", request.cookie.to_string()),
-            ],
-        );
+        if self.config.logger.debug_enabled() {
+            self.config.logger.debug(
+                "node",
+                "control ipc masuk",
+                &[
+                    ("kind", format!("{:?}", request.kind)),
+                    ("cmd", request.cmd.clone()),
+                    ("cookie", request.cookie.to_string()),
+                ],
+            );
+        }
         match (request.kind, request.cmd.as_str()) {
             (MessageType::IpcCall, "tunnel_init") => {
                 // ADR-0046: `ext_ip` dari server tidak lagi diverifikasi melalui
@@ -109,14 +111,18 @@ impl Node {
             },
             (MessageType::IpcPost, "connect") => match self.prepare_tunnel(&request, semaphore) {
                 Ok(prepared) => self.spawn_tunnel(prepared, cid, tunnels, status.stats),
-                Err(error) => self.config.logger.debug(
-                    "node",
-                    "connect post ditolak",
-                    &[
-                        ("worker", self.config.id.to_string()),
-                        ("error", error.to_owned()),
-                    ],
-                ),
+                Err(error) => {
+                    if self.config.logger.debug_enabled() {
+                        self.config.logger.debug(
+                            "node",
+                            "connect post ditolak",
+                            &[
+                                ("worker", self.config.id.to_string()),
+                                ("error", error.to_owned()),
+                            ],
+                        );
+                    }
+                }
             },
             (MessageType::IpcPost, "cid_set") => {
                 *cid = request

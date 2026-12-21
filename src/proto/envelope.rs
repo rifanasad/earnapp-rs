@@ -26,7 +26,13 @@ pub struct Envelope {
 
 impl Envelope {
     pub fn parse(bytes: &[u8]) -> Result<Self, ProtoError> {
-        let mut value: Value = serde_json::from_slice(bytes)?;
+        let value: Value = serde_json::from_slice(bytes)?;
+        Self::from_value(value)
+    }
+
+    /// Bentuk dari `Value` yang sudah diparse agar pemanggil tidak perlu
+    /// memparse JSON dua kali saat fallback ke frame kontrol mux.
+    pub fn from_value(mut value: Value) -> Result<Self, ProtoError> {
         // Paritas resmi: argumen dapat datang sebagai `msg` atau `arg:[...]`.
         // Dispatcher resmi memakai `arg = msg.arg || [msg.msg]`; bentuk `arg`
         // dinormalisasi ke elemen pertama dan didahulukan seperti perilaku resmi.

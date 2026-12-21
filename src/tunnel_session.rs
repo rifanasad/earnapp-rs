@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::net::{TcpSocket, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::error::{AppError, Result};
@@ -29,6 +29,7 @@ use crate::tunnel_target;
 use crate::tunnel_udp;
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_DNS_INFLIGHT: usize = 16;
 
 /// Peristiwa asinkron yang dikirim kembali ke loop tunnel.
 pub enum SessionEvent {
@@ -79,6 +80,7 @@ struct OpeningEntry {
     requested_vfd: Option<u32>,
     use_ack: bool,
     advertised_win_size: u64,
+    abort: Option<AbortHandle>,
 }
 
 struct TimelineState {
@@ -171,6 +173,8 @@ pub struct Session {
     next_generation: u64,
     last_vfd: u32,
     tasks: JoinSet<u32>,
+    control_tasks: JoinSet<()>,
+    dns_permits: Arc<Semaphore>,
     egress: Arc<Egress>,
     events: mpsc::Sender<SessionEvent>,
     sampler: ProcSampler,
@@ -199,6 +203,8 @@ impl Session {
             next_generation: 1,
             last_vfd: 1,
             tasks: JoinSet::new(),
+            control_tasks: JoinSet::new(),
+            dns_permits: Arc::new(Semaphore::new(MAX_DNS_INFLIGHT)),
             egress,
             events,
             sampler: ProcSampler::default(),
@@ -212,41 +218,70 @@ impl Session {
     /// oleh [`Session::flush_outbox`].
     pub fn handle_text(&mut self, text: &str) -> Result<Option<String>> {
         self.activity.touch();
-        let request = match Envelope::parse(text.as_bytes()) {
-            Ok(request) => request,
+        let value: Value = match serde_json::from_str(text) {
+            Ok(value) => value,
             Err(error) => {
-                // Frame kontrol mux `{vfd,ack|win_size|fin}` bukan Envelope IPC; jangan
-                // matikan tunnel karena frame sah dari peer (parity resmi ws.js).
-                if let Some(control) = parse_mux_control(text) {
-                    self.handle_mux_control(control);
-                    return Ok(None);
+                if self.logger.debug_enabled() {
+                    self.logger.debug(
+                        "tunnel",
+                        "agent ipc mentah tidak valid",
+                        &[("raw", text.to_owned()), ("error", error.to_string())],
+                    );
                 }
-                self.logger.debug(
-                    "tunnel",
-                    "agent ipc mentah tidak valid",
-                    &[("raw", text.to_owned()), ("error", error.to_string())],
-                );
                 return Err(AppError::Runtime(error.to_string()));
             }
         };
-        self.logger.debug(
-            "tunnel",
-            "agent ipc masuk",
-            &[
-                ("kind", format!("{:?}", request.kind)),
-                ("cmd", request.cmd.clone()),
-                ("cookie", request.cookie.to_string()),
-            ],
-        );
-        let cmd = request.cmd.clone();
-        if cmd == "tun" || cmd == "tun_close" {
+        let has_envelope = value
+            .as_object()
+            .is_some_and(|object| object.contains_key("cmd") || object.contains_key("type"));
+        let parsed = if has_envelope {
+            Envelope::from_value(value)
+        } else if let Some(control) = parse_mux_control_value(&value) {
+            // Frame kontrol mux `{vfd,ack|win_size|fin}` bukan Envelope IPC; jangan
+            // matikan tunnel karena frame sah dari peer (parity resmi ws.js).
+            self.handle_mux_control(control);
+            return Ok(None);
+        } else {
+            Envelope::from_value(value)
+        };
+        let request = match parsed {
+            Ok(request) => request,
+            Err(error) => {
+                if self.logger.debug_enabled() {
+                    self.logger.debug(
+                        "tunnel",
+                        "agent ipc mentah tidak valid",
+                        &[("raw", text.to_owned()), ("error", error.to_string())],
+                    );
+                }
+                return Err(AppError::Runtime(error.to_string()));
+            }
+        };
+        if self.logger.debug_enabled() {
             self.logger.debug(
                 "tunnel",
-                "agent ipc detail",
-                &[("cmd", cmd.clone()), ("msg", request.msg.to_string())],
+                "agent ipc masuk",
+                &[
+                    ("kind", format!("{:?}", request.kind)),
+                    ("cmd", request.cmd.clone()),
+                    ("cookie", request.cookie.to_string()),
+                ],
             );
+            if request.cmd == "tun" || request.cmd == "tun_close" {
+                self.logger.debug(
+                    "tunnel",
+                    "agent ipc detail",
+                    &[("cmd", request.cmd.clone()), ("msg", request.msg.to_string())],
+                );
+            }
         }
-        match cmd.as_str() {
+        if request.cmd == "tun" {
+            return self.open_stream(request);
+        }
+        if request.cmd == "dns" {
+            return self.spawn_dns(request);
+        }
+        match request.cmd.as_str() {
             "tunnel_init" => {
                 let body = agent_init(&self.uuid, &self.cid).to_string();
                 self.result(&request, &body)
@@ -257,11 +292,6 @@ impl Session {
                     .map_err(|error| AppError::Runtime(error.to_string()))?;
                 self.result(&request, &body)
             }
-            "dns" => {
-                self.spawn_dns(request);
-                Ok(None)
-            }
-            "tun" => self.open_stream(request),
             "tun_close" => {
                 self.close_stream(&request);
                 self.result(&request, "{}")
@@ -286,7 +316,11 @@ impl Session {
             .map_err(|error| AppError::Runtime(error.to_string()))
     }
 
-    fn spawn_dns(&self, request: Envelope) {
+    fn spawn_dns(&mut self, request: Envelope) -> Result<Option<String>> {
+        let permit = match Arc::clone(&self.dns_permits).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return self.result(&request, "{\"err\":\"DNS failed\"}"),
+        };
         let domain = request
             .msg
             .get("domain")
@@ -303,14 +337,16 @@ impl Session {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let events = self.events.clone();
-        tokio::spawn(async move {
+        let _ = self.control_tasks.spawn(async move {
+            let _permit = permit;
             let value = dns_value(domain.as_deref(), resolve_type.as_deref(), get_servers).await;
             let _ = events.send(SessionEvent::Reply { request, value }).await;
         });
+        Ok(None)
     }
 
     fn open_stream(&mut self, request: Envelope) -> Result<Option<String>> {
-        let Ok(tun) = serde_json::from_value::<TunRequest>(request.msg.clone()) else {
+        let Ok(tun) = TunRequest::deserialize(&request.msg) else {
             return self.result(&request, "{\"err\":\"bad tun request\"}");
         };
         if tun.host.is_empty() || tun.port == 0 {
@@ -346,7 +382,7 @@ impl Session {
         let port = tun.port;
         let resolve_type = tun.resolve_type;
         let allow_loopback = self.allow_loopback_targets;
-        tokio::spawn(async move {
+        let abort = self.control_tasks.spawn(async move {
             let mut timeline = vec![TimelinePoint::new(TimelineKind::Init)];
             let outcome = open_target(
                 OpenTargetParams {
@@ -391,6 +427,9 @@ impl Session {
             };
             let _ = events.send(event).await;
         });
+        if let Some(entry) = self.opening.get_mut(&generation) {
+            entry.abort = Some(abort);
+        }
         Ok(None)
     }
 
@@ -404,6 +443,7 @@ impl Session {
             requested_vfd,
             use_ack: stream_opt.use_ack,
             advertised_win_size: stream_opt.advertised_win_size(),
+            abort: None,
         };
         let _ = self.opening.insert(generation, entry);
         generation
@@ -483,6 +523,7 @@ impl Session {
 
     pub async fn apply_event(&mut self, ws: &mut Ws, event: SessionEvent) -> Result<()> {
         self.activity.touch();
+        self.reap_control_tasks();
         match event {
             SessionEvent::Reply { request, value } => {
                 let body = serde_json::to_string(&value)
@@ -752,8 +793,13 @@ impl Session {
         let mut cancelled_ack = false;
         self.opening.retain(|_, entry| {
             let matched = entry.requested_vfd == Some(vfd);
-            if matched && entry.use_ack {
-                cancelled_ack = true;
+            if matched {
+                if entry.use_ack {
+                    cancelled_ack = true;
+                }
+                if let Some(abort) = entry.abort.take() {
+                    abort.abort();
+                }
             }
             !matched
         });
@@ -799,22 +845,26 @@ impl Session {
                 if let Some(window) = self.window_for(vfd).filter(|_| win_size > 0) {
                     window.on_win_size(win_size);
                 }
-                self.logger.debug(
-                    "tunnel",
-                    "mux window stream diterima",
-                    &[("vfd", vfd.to_string()), ("win_size", win_size.to_string())],
-                );
+                if self.logger.debug_enabled() {
+                    self.logger.debug(
+                        "tunnel",
+                        "mux window stream diterima",
+                        &[("vfd", vfd.to_string()), ("win_size", win_size.to_string())],
+                    );
+                }
             }
             MuxControl::Ack { vfd, ack } => {
                 // Paritas `_on_json` resmi: `msg.ack` bernilai 0 diabaikan.
                 if let Some(window) = self.window_for(vfd).filter(|_| ack > 0) {
                     window.on_ack(ack);
                 }
-                self.logger.debug(
-                    "tunnel",
-                    "mux ack stream diterima",
-                    &[("vfd", vfd.to_string()), ("ack", ack.to_string())],
-                );
+                if self.logger.debug_enabled() {
+                    self.logger.debug(
+                        "tunnel",
+                        "mux ack stream diterima",
+                        &[("vfd", vfd.to_string()), ("ack", ack.to_string())],
+                    );
+                }
             }
             MuxControl::Fin { vfd, error } => {
                 if let Some(error) = error {
@@ -823,7 +873,7 @@ impl Session {
                         "mux fin stream dengan error",
                         &[("vfd", vfd.to_string()), ("error", error)],
                     );
-                } else {
+                } else if self.logger.debug_enabled() {
                     self.logger.debug(
                         "tunnel",
                         "mux fin stream diterima",
@@ -833,11 +883,13 @@ impl Session {
                 self.close_vfd(vfd);
             }
             MuxControl::Unknown { vfd } => {
-                self.logger.debug(
-                    "tunnel",
-                    "mux kontrol tidak dikenal diabaikan",
-                    &[("vfd", vfd.to_string())],
-                );
+                if self.logger.debug_enabled() {
+                    self.logger.debug(
+                        "tunnel",
+                        "mux kontrol tidak dikenal diabaikan",
+                        &[("vfd", vfd.to_string())],
+                    );
+                }
             }
         }
     }
@@ -864,10 +916,31 @@ impl Session {
         !self.tasks.is_empty()
     }
 
+    fn reap_control_tasks(&mut self) {
+        while let Some(result) = self.control_tasks.try_join_next() {
+            if let Err(error) = result {
+                if !error.is_cancelled() {
+                    self.logger.warn(
+                        "tunnel",
+                        "control task join error",
+                        &[("error", error.to_string())],
+                    );
+                }
+            }
+        }
+    }
+
     pub async fn shutdown(&mut self) {
         self.egress.close();
         self.tasks.abort_all();
+        self.control_tasks.abort_all();
         while self.tasks.join_next().await.is_some() {}
+        while self.control_tasks.join_next().await.is_some() {}
+        for (_, entry) in self.opening.drain() {
+            if let Some(abort) = entry.abort {
+                abort.abort();
+            }
+        }
         let entries: Vec<(u32, StreamEntry)> = self.streams.drain().collect();
         self.stats
             .streams_closed(u32::try_from(entries.len()).unwrap_or(u32::MAX));
@@ -878,7 +951,6 @@ impl Session {
             }
             self.egress.remove(vfd);
         }
-        self.opening.clear();
         self.outbox.clear();
     }
 }
@@ -1043,8 +1115,13 @@ fn mux_flag_truthy(value: &Value) -> bool {
     }
 }
 
+#[cfg(test)]
 fn parse_mux_control(text: &str) -> Option<MuxControl> {
     let value = serde_json::from_str::<Value>(text).ok()?;
+    parse_mux_control_value(&value)
+}
+
+fn parse_mux_control_value(value: &Value) -> Option<MuxControl> {
     let object = value.as_object()?;
     if object.contains_key("type") || object.contains_key("cmd") {
         return None;

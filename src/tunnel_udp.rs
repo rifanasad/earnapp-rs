@@ -128,15 +128,17 @@ pub async fn udp_task(
             }
         }
     }
-    context.logger.debug(
-        "tunnel",
-        "stream udp selesai",
-        &[
-            ("vfd", vfd.to_string()),
-            ("socket_ke_peer", uploaded.to_string()),
-            ("peer_ke_socket", downloaded.to_string()),
-        ],
-    );
+    if context.logger.debug_enabled() {
+        context.logger.debug(
+            "tunnel",
+            "stream udp selesai",
+            &[
+                ("vfd", vfd.to_string()),
+                ("socket_ke_peer", uploaded.to_string()),
+                ("peer_ke_socket", downloaded.to_string()),
+            ],
+        );
+    }
     vfd
 }
 
