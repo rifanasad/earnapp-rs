@@ -240,14 +240,23 @@ mod tests {
             egress.try_push(1, vec![0; 7]),
             PushResult::TooLarge
         ));
-        assert!(matches!(egress.try_push(1, frame(1, &[1; 4])), PushResult::Ok));
-        assert!(matches!(egress.try_push(2, frame(2, &[2; 4])), PushResult::Ok));
+        assert!(matches!(
+            egress.try_push(1, frame(1, &[1; 4])),
+            PushResult::Ok
+        ));
+        assert!(matches!(
+            egress.try_push(2, frame(2, &[2; 4])),
+            PushResult::Ok
+        ));
         assert!(matches!(
             egress.try_push(3, frame(3, &[3; 4])),
             PushResult::Full(_)
         ));
         assert!(egress.pop(1).is_some());
-        assert!(matches!(egress.try_push(3, frame(3, &[3; 4])), PushResult::Ok));
+        assert!(matches!(
+            egress.try_push(3, frame(3, &[3; 4])),
+            PushResult::Ok
+        ));
     }
 
     #[tokio::test]
