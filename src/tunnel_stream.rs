@@ -149,7 +149,10 @@ async fn stream_task_with_idle(
                     emit_timeline(&context, vec![point]).await;
                 }
                 if context.send_ack && downloaded > posted_ack {
-                    let event = SessionEvent::Ack { vfd, ack: downloaded };
+                    let event = SessionEvent::Ack {
+                        vfd,
+                        ack: downloaded,
+                    };
                     let _ = context.events.send(event).await;
                     posted_ack = downloaded;
                 }
@@ -417,7 +420,13 @@ mod tests {
             receiver,
             64,
             Duration::from_secs(5),
-            context(5, Arc::clone(&egress), events, Some(Arc::clone(&window)), true),
+            context(
+                5,
+                Arc::clone(&egress),
+                events,
+                Some(Arc::clone(&window)),
+                true,
+            ),
         ));
         let token = tokio::time::timeout(Duration::from_secs(2), ready.recv())
             .await
@@ -448,7 +457,10 @@ mod tests {
                 break;
             }
         }
-        assert!(saw_ack, "ack use_ack harus dikirim walau jendela keluar penuh");
+        assert!(
+            saw_ack,
+            "ack use_ack harus dikirim walau jendela keluar penuh"
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(80), ready.recv())
                 .await
@@ -492,5 +504,4 @@ mod tests {
         assert_eq!(egress.pop(31).expect("data keluar"), b"hai");
         handle.abort();
     }
-
 }
