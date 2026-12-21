@@ -8,6 +8,49 @@ use crate::tunnel_session::SessionEvent;
 use crate::tunnel_stream::{emit_timeline, push_outbound, StreamContext};
 
 const MAX_DATAGRAM: usize = 65_535;
+const PENDING_COMPACT_MIN: usize = 64 * 1024;
+
+/// Penampung aliran datagram masuk (2 byte panjang + payload) dengan pembacaan
+/// berbasis indeks; prefix yang sudah diproses dipadatkan secara berkala agar
+/// banyak datagram dalam satu chunk tidak memicu pergeseran O(n^2).
+struct DatagramBuffer {
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+impl DatagramBuffer {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            offset: 0,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if self.offset >= self.bytes.len() {
+            self.bytes.clear();
+            self.offset = 0;
+        } else if self.offset >= PENDING_COMPACT_MIN && self.offset >= self.bytes.len() / 2 {
+            self.bytes.drain(..self.offset);
+            self.offset = 0;
+        }
+        self.bytes.extend_from_slice(chunk);
+    }
+
+    fn next_range(&mut self) -> Option<(usize, usize)> {
+        let start = self.offset.checked_add(2)?;
+        let end = {
+            let header = self.bytes.get(self.offset..start)?;
+            let length = usize::from(u16::from_be_bytes([header[0], header[1]]));
+            start.checked_add(length)?
+        };
+        if end > self.bytes.len() {
+            return None;
+        }
+        self.offset = end;
+        Some((start, end))
+    }
+}
 
 /// Membuat socket UDP terhubung ke target (`connect` membatasi balasan hanya
 /// dari alamat target dan memudahkan deteksi error ICMP).
@@ -39,21 +82,6 @@ pub fn encode_datagram(payload: &[u8]) -> Option<Vec<u8>> {
     Some(framed)
 }
 
-/// Mengurai satu datagram utuh dari aliran `Udp_unwrap`; `None` berarti data
-/// belum lengkap dan harus menunggu chunk berikutnya.
-fn take_datagram(pending: &mut Vec<u8>) -> Option<Vec<u8>> {
-    if pending.len() < 2 {
-        return None;
-    }
-    let length = usize::from(u16::from_be_bytes([pending[0], pending[1]]));
-    if pending.len() < 2 + length {
-        return None;
-    }
-    let payload = pending[2..2 + length].to_vec();
-    pending.drain(..2 + length);
-    Some(payload)
-}
-
 /// Relay satu stream UDP: data peer (panjang 2 byte + datagram, bisa terpecah
 /// lintas frame) dikirim ke socket target; datagram balasan dari target
 /// dibungkus ulang dengan panjang 2 byte lalu masuk antrean egress.
@@ -66,8 +94,8 @@ pub async fn udp_task(
     context: StreamContext,
 ) -> u32 {
     let vfd = context.vfd;
-    let mut pending: Vec<u8> = Vec::new();
-    let mut recv_buffer = vec![0_u8; MAX_DATAGRAM];
+    let mut pending = DatagramBuffer::new();
+    let mut recv_buffer = vec![0_u8; MAX_DATAGRAM + 2];
     let mut tracker = TrafficTracker::new();
     let mut uploaded = 0_u64;
     let mut downloaded = 0_u64;
@@ -80,18 +108,18 @@ pub async fn udp_task(
             incoming = inbound.recv() => {
                 let Some(chunk) = incoming else { break };
                 let chunk_u64 = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-                pending.extend_from_slice(&chunk);
+                pending.push(&chunk);
                 stream_bytes = stream_bytes.saturating_add(chunk_u64);
                 if let Some(point) = tracker.on_peer_data(chunk_u64, now_ms()) {
                     emit_timeline(&context, vec![point]).await;
                 }
                 let mut failed = false;
-                while let Some(datagram) = take_datagram(&mut pending) {
-                    if socket.send(&datagram).await.is_err() {
+                while let Some((start, end)) = pending.next_range() {
+                    let len = u64::try_from(end.saturating_sub(start)).unwrap_or(u64::MAX);
+                    if socket.send(&pending.bytes[start..end]).await.is_err() {
                         failed = true;
                         break;
                     }
-                    let len = u64::try_from(datagram.len()).unwrap_or(u64::MAX);
                     downloaded = downloaded.saturating_add(len);
                 }
                 if failed {
@@ -109,18 +137,20 @@ pub async fn udp_task(
                 }
                 context.activity.touch();
             }
-            result = socket.recv(&mut recv_buffer) => {
+            result = socket.recv(&mut recv_buffer[2..]) => {
                 let count = match result {
                     Ok(count) => count,
                     Err(_) => break,
                 };
-                let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
-                let Some(frame) = encode_datagram(&recv_buffer[..count]) else {
+                let Ok(length) = u16::try_from(count) else {
                     break;
                 };
+                recv_buffer[..2].copy_from_slice(&length.to_be_bytes());
+                let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
                 let points = tracker.on_socket_data(count_u64, now_ms());
                 emit_timeline(&context, points).await;
-                if !push_outbound(&frame, context.window.as_ref(), &context.egress, vfd).await {
+                let frame = &recv_buffer[..count + 2];
+                if !push_outbound(frame, context.window.as_ref(), &context.egress, vfd).await {
                     break;
                 }
                 uploaded = uploaded.saturating_add(count_u64);
@@ -149,13 +179,24 @@ mod tests {
 
     use tokio::sync::mpsc;
 
-    use super::{connect, encode_datagram, take_datagram, udp_task};
+    use super::{connect, encode_datagram, udp_task, DatagramBuffer, PENDING_COMPACT_MIN};
     use crate::node_state::WorkerActivity;
     use crate::obs::{LogFormat, LogLevel, Logger};
+    use crate::proto::mux::MuxFrame;
     use crate::tunnel_egress::Egress;
     use crate::tunnel_queue::{Ingress, PcqConfig};
     use crate::tunnel_session::SessionEvent;
     use crate::tunnel_stream::StreamContext;
+
+    fn take_next(pending: &mut DatagramBuffer) -> Option<Vec<u8>> {
+        let (start, end) = pending.next_range()?;
+        Some(pending.bytes[start..end].to_vec())
+    }
+
+    fn pop_payload(egress: &Egress, vfd: u32) -> Vec<u8> {
+        let encoded = egress.pop(vfd).expect("frame");
+        MuxFrame::decode(&encoded).expect("mux frame").payload
+    }
 
     fn context(
         vfd: u32,
@@ -181,22 +222,55 @@ mod tests {
         let oversize = [0_u8; 65_536];
         assert!(encode_datagram(&oversize).is_none());
 
-        let mut pending = Vec::new();
-        pending.push(framed[0]);
-        assert!(take_datagram(&mut pending).is_none());
-        pending.extend_from_slice(&framed[1..3]);
-        assert!(take_datagram(&mut pending).is_none());
-        pending.extend_from_slice(&framed[3..]);
-        assert_eq!(take_datagram(&mut pending), Some(b"ping".to_vec()));
-        assert!(take_datagram(&mut pending).is_none());
+        let mut pending = DatagramBuffer::new();
+        pending.push(&framed[..1]);
+        assert!(take_next(&mut pending).is_none());
+        pending.push(&framed[1..3]);
+        assert!(take_next(&mut pending).is_none());
+        pending.push(&framed[3..]);
+        assert_eq!(take_next(&mut pending), Some(b"ping".to_vec()));
+        assert!(take_next(&mut pending).is_none());
 
         let mut both = framed.clone();
         both.extend_from_slice(b"\x00\x00");
-        let mut pending = both;
-        assert_eq!(take_datagram(&mut pending), Some(b"ping".to_vec()));
-        assert_eq!(take_datagram(&mut pending), Some(Vec::new()));
-        assert!(pending.is_empty());
-        assert!(take_datagram(&mut pending).is_none());
+        let mut pending = DatagramBuffer::new();
+        pending.push(&both);
+        assert_eq!(take_next(&mut pending), Some(b"ping".to_vec()));
+        assert_eq!(take_next(&mut pending), Some(Vec::new()));
+        assert_eq!(pending.offset, pending.bytes.len());
+        pending.push(&[]);
+        assert!(pending.bytes.is_empty());
+        assert!(take_next(&mut pending).is_none());
+    }
+
+    #[test]
+    fn buffer_datagram_memadatkan_prefix_dan_memproses_banyak_bingkai() {
+        let count = 20_000_u32;
+        let mut stream = Vec::new();
+        for index in 0..count {
+            let framed = encode_datagram(&index.to_be_bytes()).expect("encode");
+            stream.extend_from_slice(&framed);
+        }
+        let mut pending = DatagramBuffer::new();
+        let mut taken = 0_u32;
+        let mut max_buffered = 0_usize;
+        for chunk in stream.chunks(97) {
+            pending.push(chunk);
+            max_buffered = max_buffered.max(pending.bytes.len());
+            while let Some((start, end)) = pending.next_range() {
+                let payload = &pending.bytes[start..end];
+                assert_eq!(payload, &taken.to_be_bytes());
+                taken = taken.checked_add(1).expect("penghitung");
+            }
+        }
+        assert_eq!(taken, count);
+        assert_eq!(pending.offset, pending.bytes.len());
+        assert!(
+            max_buffered <= PENDING_COMPACT_MIN + 128,
+            "prefix terproses harus dipadatkan agar buffer tidak tumbuh linear"
+        );
+        pending.push(&[]);
+        assert!(pending.bytes.is_empty());
     }
 
     #[tokio::test]
@@ -236,7 +310,7 @@ mod tests {
             .expect("ready")
             .expect("vfd");
         assert_eq!(token, 5);
-        let echoed = egress.pop(5).expect("frame");
+        let echoed = pop_payload(&egress, 5);
         assert_eq!(echoed, ping);
 
         let pong = encode_datagram(b"pong-udp").expect("encode");
@@ -246,7 +320,7 @@ mod tests {
             .expect("ready")
             .expect("vfd");
         assert_eq!(token, 5);
-        assert_eq!(egress.pop(5).expect("frame"), pong);
+        assert_eq!(pop_payload(&egress, 5), pong);
 
         drop(ingress);
         let vfd = tokio::time::timeout(Duration::from_secs(2), &mut handle)
