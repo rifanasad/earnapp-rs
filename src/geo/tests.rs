@@ -244,6 +244,6 @@ async fn acquire_menghormati_deadline_dan_melewati_cooldown() {
     let started = Instant::now();
     assert!(!acquire(blocked, Instant::now() + Duration::from_secs(15)).await);
     assert!(started.elapsed() < Duration::from_millis(500));
-    let fresh = Gate::new(blocked, Instant::now());
+    let mut fresh = Gate::new(blocked, Instant::now());
     assert!(fresh.take(Instant::now()).is_none());
 }
