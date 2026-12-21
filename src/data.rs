@@ -3,19 +3,26 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use fs4::FileExt;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::{AppError, Result};
+
+#[derive(Debug, Default)]
+struct InstallUrlState {
+    loaded: bool,
+    urls: BTreeSet<String>,
+}
 
 #[derive(Clone, Debug)]
 pub struct DataDir {
     root: PathBuf,
     nodes_file: Option<PathBuf>,
+    install_urls: Arc<StdMutex<InstallUrlState>>,
 }
 
 #[derive(Debug)]
@@ -36,6 +43,7 @@ impl DataDir {
         Self {
             root,
             nodes_file: None,
+            install_urls: Arc::new(StdMutex::new(InstallUrlState::default())),
         }
     }
 
@@ -181,27 +189,80 @@ impl DataDir {
         self.atomic_write(&self.nodes_path(), body.as_bytes())
     }
 
+    fn lock_install_urls(&self) -> std::sync::MutexGuard<'_, InstallUrlState> {
+        match self.install_urls.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
     /// Catat URL instalasi (paritas C `--new`): dedup terhadap isi yang ada,
     /// supaya restart/re-registrasi tidak menumpuk baris ganda.
     pub fn append_install_url(&self, uuid: &str) -> Result<()> {
-        if !valid_uuid(uuid) {
-            return Err(AppError::Data("UUID instalasi tidak valid".to_owned()));
+        self.append_urls(std::iter::once(uuid))
+    }
+
+    /// Catat beberapa URL instalasi sekaligus: satu pembacaan cache dan satu
+    /// fsync untuk seluruh batch.
+    pub fn append_install_urls(&self, uuids: &[String]) -> Result<()> {
+        self.append_urls(uuids.iter().map(String::as_str))
+    }
+
+    fn append_urls<'a>(&self, uuids: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        let mut lines = Vec::new();
+        for uuid in uuids {
+            if !valid_uuid(uuid) {
+                return Err(AppError::Data("UUID instalasi tidak valid".to_owned()));
+            }
+            lines.push(format!("https://earnapp.com/r/{uuid}"));
         }
-        self.ensure()?;
-        let path = self.root.join("new_node_urls.txt");
-        let line = format!("https://earnapp.com/r/{uuid}");
-        let existing = std::fs::read_to_string(&path).unwrap_or_default();
-        if existing.lines().any(|item| item.trim() == line) {
+        if lines.is_empty() {
             return Ok(());
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&path)?;
-        writeln!(file, "{line}")?;
-        file.sync_all()?;
-        Ok(())
+        let path = self.root.join("new_node_urls.txt");
+        let mut state = self.lock_install_urls();
+        self.ensure()?;
+        if !state.loaded {
+            let existing = std::fs::read_to_string(&path).unwrap_or_default();
+            state.urls = existing
+                .lines()
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect();
+            state.loaded = true;
+        }
+        let mut fresh = BTreeSet::new();
+        for line in lines {
+            if !state.urls.contains(&line) {
+                fresh.insert(line);
+            }
+        }
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let write_result = (|| -> Result<()> {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&path)?;
+            for line in &fresh {
+                writeln!(file, "{line}")?;
+            }
+            file.sync_all()?;
+            Ok(())
+        })();
+        match write_result {
+            Ok(()) => {
+                state.urls.extend(fresh);
+                Ok(())
+            }
+            Err(error) => {
+                state.loaded = false;
+                Err(error)
+            }
+        }
     }
 
     pub fn load_nodes_meta(&self) -> Result<RegistrationMeta> {
@@ -264,10 +325,17 @@ pub struct RegistrationMeta {
 /// Kegagalan tulis disk tidak membatalkan worker (best-effort); pemanggil
 /// cukup mencatat warning — state in-memory sudah benar dan akan catch up
 /// pada `mark` berikutnya.
+struct RegState {
+    registered: BTreeMap<String, u64>,
+    generation: u64,
+    persisted_generation: u64,
+}
+
 #[derive(Clone)]
 pub struct RegBook {
     data_dir: DataDir,
-    inner: Arc<Mutex<BTreeMap<String, u64>>>,
+    inner: Arc<StdMutex<RegState>>,
+    write_lock: Arc<AsyncMutex<()>>,
     max_age: Duration,
 }
 
@@ -277,56 +345,97 @@ impl RegBook {
     /// semua node terpace).
     pub async fn load(data_dir: &DataDir, max_age: Duration) -> Result<Self> {
         let meta = data_dir.load_nodes_meta()?;
-        Ok(Self {
-            data_dir: data_dir.clone(),
-            inner: Arc::new(Mutex::new(meta.registered)),
-            max_age,
-        })
+        Ok(Self::with_registered(data_dir, meta.registered, max_age))
     }
 
     /// RegBook kosong tanpa membaca disk (fallback sidecar rusak).
     pub fn empty(data_dir: &DataDir, max_age: Duration) -> Self {
+        Self::with_registered(data_dir, BTreeMap::new(), max_age)
+    }
+
+    fn with_registered(
+        data_dir: &DataDir,
+        registered: BTreeMap<String, u64>,
+        max_age: Duration,
+    ) -> Self {
         Self {
             data_dir: data_dir.clone(),
-            inner: Arc::new(Mutex::new(BTreeMap::new())),
+            inner: Arc::new(StdMutex::new(RegState {
+                registered,
+                generation: 0,
+                persisted_generation: 0,
+            })),
+            write_lock: Arc::new(AsyncMutex::new(())),
             max_age,
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, RegState> {
+        match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
         }
     }
 
     /// Epoch ms registrasi sukses terakhir untuk `uuid` (`None` bila tidak ada).
     pub async fn last_registered(&self, uuid: &str) -> Option<u64> {
-        let state = self.inner.lock().await;
-        state.get(uuid).copied()
+        let state = self.lock_state();
+        state.registered.get(uuid).copied()
     }
 
     /// True bila uuid sudah berhasil diregistrasi kurang dari `max_age` lalu.
     pub async fn is_fresh(&self, uuid: &str) -> bool {
-        let state = self.inner.lock().await;
-        state.get(uuid).is_some_and(|registered| {
-            epoch_ms().saturating_sub(*registered) < self.max_age.as_millis() as u64
+        let registered = {
+            let state = self.lock_state();
+            state.registered.get(uuid).copied()
+        };
+        registered.is_some_and(|registered| {
+            epoch_ms().saturating_sub(registered) < self.max_age.as_millis() as u64
         })
     }
 
-    /// Catat registrasi sukses. Simpan di dalam lock agar file di disk tidak
-    /// pernah tertinggal dari state in-memory pada kasus mark konkuren.
+    /// Catat registrasi sukses. Snapshot diambil singkat di bawah mutex sinkron,
+    /// lalu ditulis ke disk lewat blocking task dengan serialisasi penulis agar
+    /// state in-memory dan file tidak pernah tertinggal.
     pub async fn mark(&self, uuid: &str) -> Result<()> {
-        let mut state = self.inner.lock().await;
-        state.insert(uuid.to_owned(), epoch_ms());
-        let meta = RegistrationMeta {
-            registered: state.clone(),
-        };
-        self.data_dir.save_nodes_meta(&meta)
+        {
+            let mut state = self.lock_state();
+            state.registered.insert(uuid.to_owned(), epoch_ms());
+            state.generation = state.generation.wrapping_add(1);
+        }
+        self.persist().await
     }
 
     /// Hapus info kesegaran (mis. server menolak node dengan
     /// `tunnel_init_decline`) supaya sesi berikutnya registrasi ulang terpace.
     pub async fn invalidate(&self, uuid: &str) -> Result<()> {
-        let mut state = self.inner.lock().await;
-        state.remove(uuid);
-        let meta = RegistrationMeta {
-            registered: state.clone(),
+        {
+            let mut state = self.lock_state();
+            state.registered.remove(uuid);
+            state.generation = state.generation.wrapping_add(1);
+        }
+        self.persist().await
+    }
+
+    async fn persist(&self) -> Result<()> {
+        let _writer = self.write_lock.lock().await;
+        let (generation, registered) = {
+            let state = self.lock_state();
+            if state.persisted_generation >= state.generation {
+                return Ok(());
+            }
+            (state.generation, state.registered.clone())
         };
-        self.data_dir.save_nodes_meta(&meta)
+        let data_dir = self.data_dir.clone();
+        let meta = RegistrationMeta { registered };
+        let result = tokio::task::spawn_blocking(move || data_dir.save_nodes_meta(&meta))
+            .await
+            .map_err(|error| AppError::Runtime(format!("tulis nodes_meta gagal: {error}")))?;
+        if result.is_ok() {
+            let mut state = self.lock_state();
+            state.persisted_generation = state.persisted_generation.max(generation);
+        }
+        result
     }
 }
 
@@ -361,7 +470,7 @@ pub fn new_uuid() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{new_uuid, valid_uuid, DataDir, RegBook, RegistrationMeta};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex as StdMutex};
     use std::time::Duration;
 
     fn temporary_dir() -> DataDir {
@@ -552,4 +661,39 @@ mod tests {
         assert_eq!(meta.registered.len(), 16);
         std::fs::remove_dir_all(dir.root()).expect("cleanup");
     }
+    #[tokio::test]
+    async fn regbook_mark_dan_invalidate_konkuren_sinkron_dengan_disk() {
+        let dir = temporary_dir();
+        let book = Arc::new(
+            RegBook::load(&dir, Duration::from_secs(60))
+                .await
+                .expect("load"),
+        );
+        let mut tasks = Vec::new();
+        for index in 0..16 {
+            let book = Arc::clone(&book);
+            tasks.push(tokio::spawn(async move {
+                let kept = format!("sdk-node-{index:032x}");
+                let removed = format!("sdk-node-{:032x}", index + 100);
+                book.mark(&kept).await.expect("mark");
+                book.mark(&removed).await.expect("mark sementara");
+                book.invalidate(&removed).await.expect("invalidate");
+            }));
+        }
+        for task in tasks {
+            task.await.expect("task");
+        }
+        let meta = dir.load_nodes_meta().expect("meta di disk");
+        for index in 0..16 {
+            let kept = format!("sdk-node-{index:032x}");
+            let removed = format!("sdk-node-{:032x}", index + 100);
+            assert!(book.is_fresh(&kept).await);
+            assert!(meta.registered.contains_key(&kept));
+            assert!(book.last_registered(&removed).await.is_none());
+            assert!(!meta.registered.contains_key(&removed));
+        }
+        assert_eq!(meta.registered.len(), 16);
+        std::fs::remove_dir_all(dir.root()).expect("cleanup");
+    }
+
 }

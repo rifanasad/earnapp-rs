@@ -278,9 +278,7 @@ pub async fn register_batch(args: &RegisterArgs, data_dir: &DataDir) -> Result<V
     let mut nodes = data_dir.load_nodes()?;
     nodes.extend(successes.iter().cloned());
     data_dir.save_nodes(&nodes)?;
-    for uuid in &successes {
-        data_dir.append_install_url(uuid)?;
-    }
+    data_dir.append_install_urls(&successes)?;
     Ok(successes)
 }
 
