@@ -57,6 +57,13 @@ fn lock_kedua_ditolak_dan_pulih_setelah_dilepas() -> TestResult {
         stderr.contains("memegang lock"),
         format!("stderr: {stderr}"),
     )?;
+    let out = run_cli_args(&cli_args(&dir, &["run", "--mode", "proxy", "--new", "1"]), &[])?;
+    ensure_exit(&out, 5)?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure(
+        stderr.contains("memegang lock"),
+        format!("stderr register-first: {stderr}"),
+    )?;
     drop(lock);
     let again = data_dir.acquire_lock()?;
     drop(again);

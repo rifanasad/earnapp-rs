@@ -30,6 +30,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 pub async fn run(config: RunConfig, logger: Arc<Logger>) -> Result<()> {
     let mut data_dir = DataDir::new(config.data_dir.clone());
     data_dir.set_nodes_file(config.nodes_file.clone());
+    let _lock = data_dir.acquire_lock()?;
     let mut signals = Signals::install()?;
     if let Some(count) = config.register_first {
         let args = crate::cli::RegisterArgs {
@@ -69,7 +70,6 @@ pub async fn run(config: RunConfig, logger: Arc<Logger>) -> Result<()> {
         "registry node dimuat",
         &[("nodes", nodes.len().to_string())],
     );
-    let _lock = data_dir.acquire_lock()?;
     let worker_count = nodes.len();
     let startup = async {
         let endpoints = Endpoints::from_test(&config.test, config.test_mode)?;
