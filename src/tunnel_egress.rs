@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, Notify};
 
 use crate::tunnel_queue::PcqConfig;
 
@@ -30,7 +30,7 @@ enum PushResult {
 pub struct Egress {
     config: PcqConfig,
     state: Mutex<EgressState>,
-    space: Semaphore,
+    space: Notify,
 }
 
 impl Egress {
@@ -44,7 +44,7 @@ impl Egress {
                 closed: false,
                 ready: Some(ready),
             }),
-            space: Semaphore::new(0),
+            space: Notify::new(),
         });
         (egress, receiver)
     }
@@ -108,22 +108,22 @@ impl Egress {
             state.queues.remove(&vfd);
         }
         drop(state);
-        self.space.add_permits(1);
+        self.space.notify_waiters();
         Some(payload)
     }
 
     /// Menunggu ruang bila antrean penuh (backpressure per stream, bukan per tunnel).
     pub async fn push(&self, vfd: u32, mut payload: Vec<u8>) -> bool {
         loop {
+            let notified = self.space.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
             match self.try_push(vfd, payload) {
                 PushResult::Ok => return true,
                 PushResult::Closed | PushResult::TooLarge => return false,
                 PushResult::Full(returned) => {
                     payload = returned;
-                    match self.space.acquire().await {
-                        Ok(permit) => permit.forget(),
-                        Err(_) => return false,
-                    }
+                    notified.await;
                 }
             }
         }
@@ -141,7 +141,7 @@ impl Egress {
         };
         drop(state);
         if freed > 0 {
-            self.space.add_permits(freed);
+            self.space.notify_waiters();
         }
     }
 
@@ -152,7 +152,7 @@ impl Egress {
         state.bytes = 0;
         state.ready = None;
         drop(state);
-        self.space.close();
+        self.space.notify_waiters();
     }
 }
 
@@ -278,5 +278,39 @@ mod tests {
             .expect("push selesai");
         assert!(!done.expect("join"));
         assert!(!egress.push(2, vec![3; 4]).await);
+    }
+
+    #[tokio::test]
+    async fn dua_penunggu_ruang_terlayani_setelah_pop_beruntun() {
+        let (egress, mut ready) = Egress::new(small());
+        assert!(egress.push(1, vec![1; 4]).await);
+        assert!(egress.push(2, vec![2; 4]).await);
+        assert_eq!(ready.recv().await, Some(1));
+        assert_eq!(ready.recv().await, Some(2));
+        let first = tokio::spawn({
+            let egress = Arc::clone(&egress);
+            async move { egress.push(1, vec![3; 4]).await }
+        });
+        let second = tokio::spawn({
+            let egress = Arc::clone(&egress);
+            async move { egress.push(2, vec![4; 4]).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!first.is_finished());
+        assert!(!second.is_finished());
+        assert!(egress.pop(1).is_some());
+        let done = tokio::time::timeout(Duration::from_secs(1), first)
+            .await
+            .expect("penunggu stream 1 selesai");
+        assert!(done.expect("join"));
+        assert_eq!(ready.recv().await, Some(1));
+        assert!(egress.pop(1).is_some());
+        assert!(egress.pop(2).is_some());
+        let done = tokio::time::timeout(Duration::from_secs(1), second)
+            .await
+            .expect("penunggu stream 2 selesai");
+        assert!(done.expect("join"));
+        assert_eq!(ready.recv().await, Some(2));
+        assert!(egress.pop(2).is_some());
     }
 }
