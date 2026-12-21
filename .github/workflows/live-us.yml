@@ -1,0 +1,223 @@
+name: live-us
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_seconds:
+        description: "Durasi run (detik; default 21240 = 5j54m, sisa margin dari batas job 360 menit)"
+        required: false
+        default: "21240"
+      max_workers:
+        description: "Maks worker aktif"
+        required: false
+        default: "1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.93.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Bangun earnappd
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --bin earnappd
+          mkdir -p dist
+          cp target/release/earnappd dist/earnappd
+          (cd dist && sha256sum earnappd | tee earnappd.sha256)
+      - name: Unggah binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: earnappd-release
+          path: |
+            dist/earnappd
+            dist/earnappd.sha256
+          retention-days: 1
+          if-no-files-found: error
+
+  live:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      LIVE_DIR: ${{ runner.temp }}/earnappd-live
+      LIVE_DATA: ${{ runner.temp }}/earnappd-live-data
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Unduh binary
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: earnappd-release
+          path: dist
+      - name: Siapkan binary dan direktori data
+        run: |
+          set -euo pipefail
+          test -f dist/earnappd
+          (cd dist && sha256sum -c earnappd.sha256)
+          chmod 755 dist/earnappd
+          mkdir -p "$LIVE_DIR" "$LIVE_DATA"
+          chmod 700 "$LIVE_DATA"
+          echo "BIN=$GITHUB_WORKSPACE/dist/earnappd" >> "$GITHUB_ENV"
+      - name: Cek negara egress
+        run: |
+          set -uo pipefail
+          rc=0
+          "$BIN" --data-dir "$LIVE_DATA" doctor --mode direct --egress-ip --json \
+            > "$LIVE_DIR/doctor.json" 2> "$LIVE_DIR/doctor.err" || rc=$?
+          echo "$rc" > "$LIVE_DIR/doctor_exit_code"
+          if [ "$rc" -ne 0 ]; then
+            echo "doctor gagal exit $rc" >&2
+            tail -n 20 "$LIVE_DIR/doctor.err" >&2 || true
+          else
+            cat "$LIVE_DIR/doctor.json"
+            country=$(jq -r '.country // empty' "$LIVE_DIR/doctor.json")
+            if [ "$country" != "US" ]; then
+              echo "negara egress bukan US: ${country:-tidak diketahui}" >&2
+              exit 1
+            fi
+          fi
+      - name: Siapkan node
+        env:
+          NODES_B64: ${{ secrets.EARNAPPD_NODES_B64 }}
+        run: |
+          set -uo pipefail
+          if [ -n "${NODES_B64:-}" ]; then
+            printf '%s' "$NODES_B64" | base64 -d > "$LIVE_DATA/nodes.txt"
+            chmod 600 "$LIVE_DATA/nodes.txt"
+            echo "secret" > "$LIVE_DIR/node_source"
+            : > "$LIVE_DIR/register.log"
+          else
+            echo "register" > "$LIVE_DIR/node_source"
+            reg_rc=0
+            "$BIN" --data-dir "$LIVE_DATA" register --count 1 \
+              > "$LIVE_DIR/register.raw.log" 2>&1 || reg_rc=$?
+            echo "$reg_rc" > "$LIVE_DIR/register_exit_code"
+            sed -E \
+              -e 's/sdk-node-[0-9a-fA-F]{32}/sdk-node-REDACTED/g' \
+              -e 's#https://earnapp\.com/r/[^[:space:]]+#https://earnapp.com/r/REDACTED#g' \
+              "$LIVE_DIR/register.raw.log" > "$LIVE_DIR/register.log"
+            rm -f "$LIVE_DIR/register.raw.log"
+          fi
+          nodes=$(grep -c '^sdk-node-' "$LIVE_DATA/nodes.txt" 2>/dev/null || true)
+          echo "nodes=${nodes:-0}"
+          if [ "${nodes:-0}" -lt 1 ]; then
+            echo "tidak ada node terdaftar" >&2
+            tail -n 30 "$LIVE_DIR/register.log" >&2 || true
+            exit 1
+          fi
+      - name: Jalankan mode direct
+        env:
+          RUN_SECONDS: ${{ inputs.run_seconds }}
+          MAX_WORKERS: ${{ inputs.max_workers }}
+        run: |
+          set -euo pipefail
+          case "$RUN_SECONDS" in ''|*[!0-9]*) echo "run_seconds tidak valid" >&2; exit 2;; esac
+          case "$MAX_WORKERS" in ''|*[!0-9]*) echo "max_workers tidak valid" >&2; exit 2;; esac
+          test -s "$LIVE_DATA/nodes.txt"
+          start=$(date +%s)
+          rc=0
+          timeout --preserve-status --signal=TERM --kill-after=30s "${RUN_SECONDS}s" \
+            "$BIN" --data-dir "$LIVE_DATA" run --mode direct \
+            --max-workers "$MAX_WORKERS" > "$LIVE_DIR/run.raw.log" 2>&1 || rc=$?
+          end=$(date +%s)
+          printf '%s\n' "$rc" > "$LIVE_DIR/exit_code"
+          printf '%s\n' "$((end - start))" > "$LIVE_DIR/elapsed_seconds"
+          sed -E \
+            -e 's/sdk-node-[0-9a-fA-F]{32}/sdk-node-REDACTED/g' \
+            -e 's/sdk-node-…[0-9a-fA-F]{4}/sdk-node-REDACTED/g' \
+            -e 's#https://earnapp\.com/r/[^[:space:]]+#https://earnapp.com/r/REDACTED#g' \
+            "$LIVE_DIR/run.raw.log" > "$LIVE_DIR/run.log"
+          rm -f "$LIVE_DIR/run.raw.log"
+          echo "exit_code=$rc elapsed_seconds=$((end - start))"
+          tail -n 80 "$LIVE_DIR/run.log" || true
+          case "$rc" in 0|143) ;; *) exit "$rc";; esac
+      - name: Tulis ringkasan
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "$LIVE_DIR"
+          for file in doctor.json doctor.err register.log run.log; do
+            [ -f "$LIVE_DIR/$file" ] || : > "$LIVE_DIR/$file"
+          done
+          exit_code=$(cat "$LIVE_DIR/exit_code" 2>/dev/null || true)
+          elapsed=$(cat "$LIVE_DIR/elapsed_seconds" 2>/dev/null || true)
+          doctor_exit=$(cat "$LIVE_DIR/doctor_exit_code" 2>/dev/null || true)
+          register_exit=$(cat "$LIVE_DIR/register_exit_code" 2>/dev/null || true)
+          node_source=$(cat "$LIVE_DIR/node_source" 2>/dev/null || true)
+          nodes=$(grep -c '^sdk-node-' "$LIVE_DATA/nodes.txt" 2>/dev/null || true)
+          country=$(jq -r '.country // empty' "$LIVE_DIR/doctor.json" 2>/dev/null || true)
+          connections=$(grep -c 'sesi kontrol terhubung' "$LIVE_DIR/run.log" || true)
+          heartbeats=$(grep -c 'heartbeat dikirim' "$LIVE_DIR/run.log" || true)
+          declines=$(grep -c 'tunnel_init_decline' "$LIVE_DIR/run.log" || true)
+          reg_rejected=$(grep -c 'registrasi permanen ditolak' "$LIVE_DIR/run.log" || true)
+          session_failed=$(grep -c 'sesi worker gagal' "$LIVE_DIR/run.log" || true)
+          jq -n \
+            --arg run_id "$GITHUB_RUN_ID" \
+            --arg commit "$GITHUB_SHA" \
+            --arg country "$country" \
+            --arg node_source "$node_source" \
+            --arg doctor_exit "$doctor_exit" \
+            --arg register_exit "$register_exit" \
+            --arg exit_code "$exit_code" \
+            --arg elapsed_seconds "$elapsed" \
+            --argjson nodes "${nodes:-0}" \
+            --argjson connections "${connections:-0}" \
+            --argjson heartbeats "${heartbeats:-0}" \
+            --argjson declines "${declines:-0}" \
+            --argjson reg_rejected "${reg_rejected:-0}" \
+            --argjson session_failed "${session_failed:-0}" \
+            '{
+              schema: 1,
+              run_id: ($run_id | tonumber),
+              commit: $commit,
+              country: $country,
+              node_source: $node_source,
+              doctor_exit_code: ($doctor_exit | if length == 0 then null else tonumber end),
+              register_exit_code: ($register_exit | if length == 0 then null else tonumber end),
+              nodes_registered: $nodes,
+              exit_code: ($exit_code | if length == 0 then null else tonumber end),
+              elapsed_seconds: ($elapsed_seconds | if length == 0 then null else tonumber end),
+              connections: $connections,
+              heartbeats: $heartbeats,
+              declines: $declines,
+              registration_rejected: $reg_rejected,
+              session_failed: $session_failed
+            }' > "$LIVE_DIR/summary.json"
+          cat "$LIVE_DIR/summary.json"
+          {
+            echo '### live-us'
+            echo '```json'
+            cat "$LIVE_DIR/summary.json"
+            echo '```'
+            echo '### registrasi'
+            echo '```text'
+            tail -n 20 "$LIVE_DIR/register.log" || true
+            echo '```'
+            echo '### event terakhir'
+            echo '```text'
+            grep -E 'sesi kontrol terhubung|heartbeat dikirim|tunnel_init_decline|registrasi permanen ditolak|sesi worker gagal|shutdown' "$LIVE_DIR/run.log" | tail -n 40 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Unggah evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: live-us-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/earnappd-live/doctor.json
+            ${{ runner.temp }}/earnappd-live/doctor.err
+            ${{ runner.temp }}/earnappd-live/register.log
+            ${{ runner.temp }}/earnappd-live/run.log
+            ${{ runner.temp }}/earnappd-live/summary.json
+          retention-days: 7
+          if-no-files-found: warn
