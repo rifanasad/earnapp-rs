@@ -15,6 +15,10 @@ on:
         description: "Endpoint proxy host:port dipisah koma untuk di-ban sebelum probe (mis. 20.98.234.24:8080)"
         required: false
         default: ""
+      force_proxy:
+        description: "Opsional: URL proxy skema://host:port untuk dipaksa sebagai satu-satunya exit (lewati probe)"
+        required: false
+        default: ""
       max_workers:
         description: "Maks worker aktif"
         required: false
@@ -77,6 +81,7 @@ jobs:
           chmod 700 "$LIVE_DATA"
           echo "BIN=$GITHUB_WORKSPACE/dist/earnappd" >> "$GITHUB_ENV"
       - name: Probe exit proxy sesuai single-ip
+        if: inputs.force_proxy == ''
         env:
           SINGLE_IP: ${{ inputs.single_ip }}
           EXCLUDE_PROXIES: ${{ inputs.exclude_proxies }}
@@ -121,6 +126,23 @@ jobs:
           fi
           echo "exit_proxy_eligible=$(wc -l < "$LIVE_DIR/eligible.txt" | tr -d ' ')"
           echo "exit_proxy_endpoints=$(paste -sd, "$LIVE_DIR/eligible_endpoints.txt")"
+      - name: Pakai exit proxy paksa
+        if: inputs.force_proxy != ''
+        env:
+          FORCE_PROXY: ${{ inputs.force_proxy }}
+        run: |
+          set -euo pipefail
+          LIVE_DIR="$RUNNER_TEMP/earnappd-live"
+          case "$FORCE_PROXY" in
+            http://*|https://*|socks4://*|socks4a://*|socks5://*|socks5h://*) ;;
+            *) echo "force_proxy harus URL skema://host:port" >&2; exit 2 ;;
+          esac
+          printf '%s\n' "$FORCE_PROXY" > "$LIVE_DIR/eligible.txt"
+          printf '%s\n' "$FORCE_PROXY" | sed -E -e 's#^[a-z0-9+.-]+://##' -e 's#^.*@##' > "$LIVE_DIR/eligible_endpoints.txt"
+          printf '{"candidates":1,"eligible":1,"by_country":{"US":1},"rejected":{}}\n' > "$LIVE_DIR/probe.json"
+          echo 0 > "$LIVE_DIR/probe_exit_code"
+          chmod 600 "$LIVE_DIR/eligible.txt" "$LIVE_DIR/eligible_endpoints.txt" "$LIVE_DIR/probe.json" "$LIVE_DIR/probe_exit_code"
+          echo "forced_exit=$(cat "$LIVE_DIR/eligible_endpoints.txt")"
       - name: Siapkan node
         env:
           NODES_B64: ${{ secrets.EARNAPPD_NODES_B64 }}

@@ -123,6 +123,7 @@ pub async fn run(config: RunConfig, logger: Arc<Logger>) -> Result<()> {
                 let (report, verified) = probe_all(
                     discovery,
                     ProbeOptions {
+                        timeout: Duration::from_secs(60),
                         allow_local_proxy: config.allow_local_proxy,
                         ..ProbeOptions::default()
                     },
