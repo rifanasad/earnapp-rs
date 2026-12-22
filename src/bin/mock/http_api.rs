@@ -198,7 +198,7 @@ fn valid_registration(body: &[u8]) -> bool {
             .get(9..)
             .is_some_and(|suffix| suffix.len() == 32 && suffix.iter().all(u8::is_ascii_hexdigit));
     valid_uuid
-        && value.get("appid").and_then(Value::as_str) == Some("node_earnapp.com")
+        && value.get("appid").and_then(Value::as_str) == Some("mac_com.earnapp")
         && value.get("version").and_then(Value::as_str) == Some("1.665.73")
 }
 

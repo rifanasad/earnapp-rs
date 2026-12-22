@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 
 pub const SDK_VERSION: &str = "1.665.73";
-pub const APPID: &str = "node_earnapp.com";
+pub const APPID: &str = "mac_com.earnapp";
 pub const USER_AGENT: &str = "Luminati/1.665.73 (sdk; )";
 
 pub fn control_init(uuid: &str) -> Value {
@@ -76,7 +76,7 @@ mod tests {
             "version":"1.665.73",
             "old_cid":"",
             "is_tv":false,
-            "appid":"node_earnapp.com",
+            "appid":"mac_com.earnapp",
             "partnerid":"luminati",
             "uuid":"sdk-node-test",
             "ifname":"eth0",
@@ -92,7 +92,7 @@ mod tests {
     fn registrasi_memuat_identitas_wire_yang_tepat() {
         let value = registration("sdk-node-test");
         assert_eq!(value["version"], "1.665.73");
-        assert_eq!(value["appid"], "node_earnapp.com");
+        assert_eq!(value["appid"], "mac_com.earnapp");
         assert_eq!(value["os"], "Debian GNU/Linux 12");
         assert!(value.get("appid_alias").is_none());
     }
