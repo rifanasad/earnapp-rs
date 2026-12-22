@@ -11,6 +11,10 @@ on:
         description: "Negara exit proxy bersama untuk --single-ip (default US)"
         required: false
         default: "US"
+      exclude_proxies:
+        description: "Endpoint proxy host:port dipisah koma untuk di-ban sebelum probe (mis. 20.98.234.24:8080)"
+        required: false
+        default: ""
       max_workers:
         description: "Maks worker aktif"
         required: false
@@ -75,10 +79,22 @@ jobs:
       - name: Probe exit proxy sesuai single-ip
         env:
           SINGLE_IP: ${{ inputs.single_ip }}
+          EXCLUDE_PROXIES: ${{ inputs.exclude_proxies }}
         run: |
           set -uo pipefail
           LIVE_DIR="$RUNNER_TEMP/earnappd-live"
           LIVE_DATA="$RUNNER_TEMP/earnappd-live-data"
+          if [ -n "${EXCLUDE_PROXIES:-}" ]; then
+            now_ms=$(( $(date +%s) * 1000 ))
+            : > "$LIVE_DATA/proxies_banned.txt"
+            IFS=',' read -ra endpoints <<< "$EXCLUDE_PROXIES"
+            for ep in "${endpoints[@]}"; do
+              ep=$(printf '%s' "$ep" | tr -d '[:space:]')
+              [ -n "$ep" ] && printf '%s#%s\n' "$ep" "$now_ms" >> "$LIVE_DATA/proxies_banned.txt"
+            done
+            chmod 600 "$LIVE_DATA/proxies_banned.txt"
+            echo "exclude_count=$(wc -l < "$LIVE_DATA/proxies_banned.txt" | tr -d ' ')"
+          fi
           rc=0
           "$BIN" --data-dir "$LIVE_DATA" probe --single-ip "$SINGLE_IP" \
             --concurrency 64 --timeout 8s \
@@ -91,6 +107,12 @@ jobs:
             -e 's#https://earnapp\.com/r/[^[:space:]]+#https://earnapp.com/r/REDACTED#g' \
             "$LIVE_DIR/probe.raw.log" > "$LIVE_DIR/probe.log"
           rm -f "$LIVE_DIR/probe.raw.log"
+          if [ -s "$LIVE_DIR/eligible.txt" ]; then
+            sed -E -e 's#^[a-z0-9+.-]+://##' -e 's#^.*@##' \
+              "$LIVE_DIR/eligible.txt" > "$LIVE_DIR/eligible_endpoints.txt"
+          else
+            : > "$LIVE_DIR/eligible_endpoints.txt"
+          fi
           cat "$LIVE_DIR/probe.json" || true
           if [ "$rc" -ne 0 ] || [ ! -s "$LIVE_DIR/eligible.txt" ]; then
             echo "probe tidak menemukan exit eligible untuk $SINGLE_IP (exit $rc)" >&2
@@ -98,6 +120,7 @@ jobs:
             exit 1
           fi
           echo "exit_proxy_eligible=$(wc -l < "$LIVE_DIR/eligible.txt" | tr -d ' ')"
+          echo "exit_proxy_endpoints=$(paste -sd, "$LIVE_DIR/eligible_endpoints.txt")"
       - name: Siapkan node
         env:
           NODES_B64: ${{ secrets.EARNAPPD_NODES_B64 }}
@@ -210,10 +233,11 @@ jobs:
           LIVE_DIR="$RUNNER_TEMP/earnappd-live"
           LIVE_DATA="$RUNNER_TEMP/earnappd-live-data"
           mkdir -p "$LIVE_DIR"
-          for file in probe.json probe.log register.log run.log; do
+          for file in probe.json probe.log eligible_endpoints.txt register.log run.log; do
             [ -f "$LIVE_DIR/$file" ] || : > "$LIVE_DIR/$file"
           done
           probe_exit=$(cat "$LIVE_DIR/probe_exit_code" 2>/dev/null || true)
+          eligible_endpoints=$(paste -sd, "$LIVE_DIR/eligible_endpoints.txt" 2>/dev/null || true)
           probe_candidates=$(jq -r '.candidates // empty' "$LIVE_DIR/probe.json" 2>/dev/null || true)
           probe_eligible=$(jq -r '.eligible // empty' "$LIVE_DIR/probe.json" 2>/dev/null || true)
           probe_by_country=$(jq -c '.by_country // empty' "$LIVE_DIR/probe.json" 2>/dev/null || true)
@@ -238,6 +262,7 @@ jobs:
             --arg run_id "$GITHUB_RUN_ID" \
             --arg commit "$GITHUB_SHA" \
             --arg single_ip "$SINGLE_IP" \
+            --arg eligible_endpoints "$eligible_endpoints" \
             --arg probe_exit "$probe_exit" \
             --arg probe_candidates "$probe_candidates" \
             --arg probe_eligible "$probe_eligible" \
@@ -263,6 +288,7 @@ jobs:
               commit: $commit,
               mode: "proxy",
               single_ip: $single_ip,
+              eligible_endpoints: ($eligible_endpoints | split(",") | map(select(length > 0))),
               probe_exit_code: ($probe_exit | if length == 0 then null else tonumber end),
               probe_candidates: ($probe_candidates | if length == 0 then null else tonumber end),
               probe_eligible: ($probe_eligible | if length == 0 then null else tonumber end),
@@ -310,6 +336,7 @@ jobs:
           path: |
             ${{ runner.temp }}/earnappd-live/probe.json
             ${{ runner.temp }}/earnappd-live/probe.log
+            ${{ runner.temp }}/earnappd-live/eligible_endpoints.txt
             ${{ runner.temp }}/earnappd-live/register.log
             ${{ runner.temp }}/earnappd-live/run.log
             ${{ runner.temp }}/earnappd-live/summary.json
