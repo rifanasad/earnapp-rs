@@ -16,7 +16,7 @@ on:
         required: false
         default: ""
       force_proxy:
-        description: "Opsional: URL proxy skema://host:port untuk dipaksa sebagai satu-satunya exit (lewati probe)"
+        description: "Opsional: satu atau lebih URL proxy skema://host:port dipisah koma; dipaksa eligible dan probe daemon tetap dijalankan"
         required: false
         default: ""
       max_workers:
@@ -130,19 +130,46 @@ jobs:
         if: inputs.force_proxy != ''
         env:
           FORCE_PROXY: ${{ inputs.force_proxy }}
+          SINGLE_IP: ${{ inputs.single_ip }}
         run: |
           set -euo pipefail
           LIVE_DIR="$RUNNER_TEMP/earnappd-live"
-          case "$FORCE_PROXY" in
-            http://*|https://*|socks4://*|socks4a://*|socks5://*|socks5h://*) ;;
-            *) echo "force_proxy harus URL skema://host:port" >&2; exit 2 ;;
+          : > "$LIVE_DIR/eligible.txt"
+          : > "$LIVE_DIR/eligible_endpoints.txt"
+          count=0
+          IFS=',' read -ra forced <<< "$FORCE_PROXY"
+          for item in "${forced[@]}"; do
+            url=$(printf '%s' "$item" | tr -d '[:space:]')
+            [ -n "$url" ] || continue
+            if ! printf '%s' "$url" | grep -Eq '^(http|https|socks4|socks4a|socks5|socks5h)://([^/@[:space:]]+@)?[^/:[:space:]]+:[0-9]{1,5}$'; then
+              echo "force_proxy harus URL skema://host:port: $url" >&2
+              exit 2
+            fi
+            if grep -Fxq "$url" "$LIVE_DIR/eligible.txt"; then
+              continue
+            fi
+            printf '%s\n' "$url" >> "$LIVE_DIR/eligible.txt"
+            printf '%s\n' "$url" | sed -E -e 's#^[a-z0-9+.-]+://##' -e 's#^.*@##' >> "$LIVE_DIR/eligible_endpoints.txt"
+            count=$((count + 1))
+          done
+          if [ "$count" -lt 1 ]; then
+            echo "force_proxy tidak berisi URL proxy valid" >&2
+            exit 2
+          fi
+          case "$SINGLE_IP" in
+            [Rr][Aa][Nn][Dd][Oo][Mm]) by_country='{}' ;;
+            *)
+              by_country=$(printf '%s' "$SINGLE_IP" | tr '[:lower:]' '[:upper:]' | \
+                jq -Rc --argjson n "$count" \
+                  'split(",") | map(select(length > 0)) | reduce .[] as $cc ({}; .[$cc] = $n)')
+              ;;
           esac
-          printf '%s\n' "$FORCE_PROXY" > "$LIVE_DIR/eligible.txt"
-          printf '%s\n' "$FORCE_PROXY" | sed -E -e 's#^[a-z0-9+.-]+://##' -e 's#^.*@##' > "$LIVE_DIR/eligible_endpoints.txt"
-          printf '{"candidates":1,"eligible":1,"by_country":{"US":1},"rejected":{}}\n' > "$LIVE_DIR/probe.json"
+          jq -n --argjson n "$count" --argjson bc "$by_country" \
+            '{candidates:$n,eligible:$n,by_country:$bc,rejected:{}}' > "$LIVE_DIR/probe.json"
           echo 0 > "$LIVE_DIR/probe_exit_code"
           chmod 600 "$LIVE_DIR/eligible.txt" "$LIVE_DIR/eligible_endpoints.txt" "$LIVE_DIR/probe.json" "$LIVE_DIR/probe_exit_code"
-          echo "forced_exit=$(cat "$LIVE_DIR/eligible_endpoints.txt")"
+          echo "forced_exit_count=$count"
+          echo "forced_exits=$(paste -sd, "$LIVE_DIR/eligible_endpoints.txt")"
       - name: Siapkan node
         env:
           NODES_B64: ${{ secrets.EARNAPPD_NODES_B64 }}
@@ -206,33 +233,74 @@ jobs:
           echo "run_for=${run_for}s elapsed_before=${elapsed_before}s"
           start=$(date +%s)
           deadline=$(( start + run_for ))
-          "$BIN" --data-dir "$LIVE_DATA" run --single-ip "$SINGLE_IP" \
-            --proxy-file "$LIVE_DIR/eligible.txt" --max-workers "$MAX_WORKERS" \
-            > "$LIVE_DIR/run.raw.log" 2>&1 &
-          pid=$!
+          raw="$LIVE_DIR/run.raw.log"
+          : > "$raw"
           early_declined=0
-          while kill -0 "$pid" 2>/dev/null; do
-            if grep -q 'tunnel_init_decline' "$LIVE_DIR/run.raw.log" 2>/dev/null; then
-              sleep 1
-              kill -TERM "$pid" 2>/dev/null || true
-              early_declined=1
-              break
-            fi
-            if [ "$(date +%s)" -ge "$deadline" ]; then
-              kill -TERM "$pid" 2>/dev/null || true
-              break
-            fi
-            sleep 5
-          done
-          for _ in $(seq 1 30); do
-            kill -0 "$pid" 2>/dev/null || break
-            sleep 1
-          done
-          if kill -0 "$pid" 2>/dev/null; then
-            kill -KILL "$pid" 2>/dev/null || true
-          fi
+          attempt=0
           rc=0
-          wait "$pid" || rc=$?
+          finished=0
+          while [ "$finished" -eq 0 ]; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              rc=0
+              break
+            fi
+            attempt=$((attempt + 1))
+            session_before=$(grep -c 'sesi kontrol terhubung' "$raw" 2>/dev/null || true)
+            attempt_declined=0
+            attempt_start=$(date +%s)
+            printf '%s\n' "--- percobaan ${attempt} ($(date -u +%FT%TZ)) ---" >> "$raw"
+            "$BIN" --data-dir "$LIVE_DATA" run --single-ip "$SINGLE_IP" \
+              --proxy-file "$LIVE_DIR/eligible.txt" --max-workers "$MAX_WORKERS" \
+              >> "$raw" 2>&1 &
+            pid=$!
+            while kill -0 "$pid" 2>/dev/null; do
+              if grep -q 'tunnel_init_decline' "$raw" 2>/dev/null; then
+                sleep 1
+                kill -TERM "$pid" 2>/dev/null || true
+                attempt_declined=1
+                early_declined=1
+                break
+              fi
+              if [ "$(date +%s)" -ge "$deadline" ]; then
+                kill -TERM "$pid" 2>/dev/null || true
+                break
+              fi
+              sleep 5
+            done
+            for _ in $(seq 1 30); do
+              kill -0 "$pid" 2>/dev/null || break
+              sleep 1
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+              kill -KILL "$pid" 2>/dev/null || true
+            fi
+            attempt_rc=0
+            wait "$pid" || attempt_rc=$?
+            now=$(date +%s)
+            session_after=$(grep -c 'sesi kontrol terhubung' "$raw" 2>/dev/null || true)
+            attempt_session=0
+            if [ "${session_after:-0}" -gt "${session_before:-0}" ]; then
+              attempt_session=1
+            fi
+            echo "attempt=${attempt} rc=${attempt_rc} session=${attempt_session} declined=${attempt_declined} elapsed=$((now - start))s"
+            if [ "$attempt_declined" -eq 1 ]; then
+              rc="$attempt_rc"
+              finished=1
+              break
+            fi
+            if [ "$now" -ge "$deadline" ]; then
+              rc="$attempt_rc"
+              finished=1
+              break
+            fi
+            # Daemon berhenti sebelum tenggat (mis. probe exit gagal): ulangi
+            # selama sisa waktu masih ada; jeda singkat mencegah spin.
+            if [ "$((now - attempt_start))" -lt 5 ]; then
+              sleep 5
+            else
+              sleep 2
+            fi
+          done
           end=$(date +%s)
           printf '%s\n' "$rc" > "$LIVE_DIR/exit_code"
           printf '%s\n' "$((end - start))" > "$LIVE_DIR/elapsed_seconds"
@@ -241,9 +309,9 @@ jobs:
             -e 's/sdk-node-[0-9a-fA-F]{32}/sdk-node-REDACTED/g' \
             -e 's/sdk-node-…[0-9a-fA-F]{4}/sdk-node-REDACTED/g' \
             -e 's#https://earnapp\.com/r/[^[:space:]]+#https://earnapp.com/r/REDACTED#g' \
-            "$LIVE_DIR/run.raw.log" > "$LIVE_DIR/run.log"
-          rm -f "$LIVE_DIR/run.raw.log"
-          echo "exit_code=$rc elapsed_seconds=$((end - start)) early_declined=$early_declined"
+            "$raw" > "$LIVE_DIR/run.log"
+          rm -f "$raw"
+          echo "exit_code=$rc elapsed_seconds=$((end - start)) early_declined=$early_declined attempts=$attempt"
           tail -n 80 "$LIVE_DIR/run.log" || true
           case "$rc" in 0|143) ;; *) exit "$rc";; esac
       - name: Tulis ringkasan
