@@ -28,7 +28,7 @@ fn proxy_auth_wajib_http_dan_socks() -> TestResult {
     block_on(async {
         let mock = Mock::start(MockOptions::new("proxy_auth_required")).await?;
         let data = TempDir::new("proxy-auth")?;
-        let args = probe_args(data.path(), mock.ready(), &["--single-ip", "DE"]);
+        let args = probe_args(data.path(), mock.ready(), &["--single-country", "DE"]);
         let out = run_cli_args(&args, &[("EARNAPPD_TEST_MODE", "1")])?;
         ensure_exit(&out, 0)?;
         let json = stdout_json(&out)?;
@@ -82,7 +82,7 @@ fn probe_menerima_hosting_dengan_negara_terverifikasi() -> TestResult {
     block_on(async {
         let mock = Mock::start(MockOptions::new("happy_path").geo_mode("hosting")).await?;
         let data = TempDir::new("geo-hosting")?;
-        let args = probe_args(data.path(), mock.ready(), &["--single-ip", "DE"]);
+        let args = probe_args(data.path(), mock.ready(), &["--single-country", "DE"]);
         let out = run_cli_args(&args, &[("EARNAPPD_TEST_MODE", "1")])?;
         ensure_exit(&out, 0)?;
         let json = stdout_json(&out)?;
@@ -148,7 +148,7 @@ fn control_only_proxy_menolak_data_plane() -> TestResult {
         let mock = Mock::start(MockOptions::new("control_only_proxy")).await?;
         let ready = mock.ready();
         let data = TempDir::new("control-only")?;
-        let args = probe_args(data.path(), ready, &["--single-ip", "DE"]);
+        let args = probe_args(data.path(), ready, &["--single-country", "DE"]);
         let out = run_cli_args(&args, &[("EARNAPPD_TEST_MODE", "1")])?;
         ensure_exit(&out, 0)?;
         let json = stdout_json(&out)?;
@@ -201,7 +201,7 @@ fn probe_export_eligible_menulis_dua_baris_dan_izin_600() -> TestResult {
         let args = probe_args(
             data.path(),
             mock.ready(),
-            &["--single-ip", "DE", "--export-eligible", &export_arg],
+            &["--single-country", "DE", "--export-eligible", &export_arg],
         );
         let out = run_cli_args(&args, &[("EARNAPPD_TEST_MODE", "1")])?;
         ensure_exit(&out, 0)?;
@@ -246,7 +246,7 @@ fn probe_export_eligible_kosong_tetap_membuat_file_600() -> TestResult {
         let args = probe_args(
             data.path(),
             mock.ready(),
-            &["--single-ip", "US", "--export-eligible", &export_arg],
+            &["--single-country", "US", "--export-eligible", &export_arg],
         );
         let out = run_cli_args(&args, &[("EARNAPPD_TEST_MODE", "1")])?;
         ensure_exit(&out, 4)?;

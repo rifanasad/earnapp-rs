@@ -99,7 +99,8 @@ fn bantuan_merundingkan_hanya_flag_inti() -> TestResult {
     let text = String::from_utf8_lossy(&run_help.stdout);
     ensure(
         text.contains("--mode")
-            && text.contains("--single-ip")
+            && text.contains("--single-country")
+            && !text.contains("--single-ip")
             && !text.contains("--country")
             && text.contains("--nodes")
             && text.contains("--proxy-file")
@@ -128,7 +129,8 @@ fn bantuan_merundingkan_hanya_flag_inti() -> TestResult {
     let text = String::from_utf8_lossy(&probe_help.stdout);
     ensure(
         text.contains("--proxy-file")
-            && text.contains("--single-ip")
+            && text.contains("--single-country")
+            && !text.contains("--single-ip")
             && text.contains("--json")
             && text.contains("Contoh:")
             && !text.contains("--country"),
@@ -147,7 +149,8 @@ fn bantuan_merundingkan_hanya_flag_inti() -> TestResult {
     ensure(
         text.contains("--json")
             && text.contains("--proxy-file")
-            && text.contains("--single-ip")
+            && text.contains("--single-country")
+            && !text.contains("--single-ip")
             && text.contains("Contoh:")
             && !text.contains("--country")
             && !text.contains("--offline")
@@ -194,6 +197,7 @@ fn flag_negara_dan_exit_policy_lama_ditolak() -> TestResult {
         ),
         (&["probe", "--country-seed", "42"], "--country-seed"),
         (&["doctor", "--exit-policy", "shared"], "--exit-policy"),
+        (&["run", "--single-ip", "US", "--dry-run"], "--single-ip"),
     ];
     for (parts, flag) in cases {
         let out = run_cli_args(&cli_args(&dir, parts), &[])?;
@@ -255,12 +259,12 @@ fn dry_run_pcq_dan_validasi_konfigurasi() -> TestResult {
     ensure_u64(pcq, "max_streams", 4, "pcq")?;
 
     let out = run_cli_args(
-        &cli_args(&dir, &["run", "--single-ip", "US,DE", "--dry-run"]),
+        &cli_args(&dir, &["run", "--single-country", "US,DE", "--dry-run"]),
         &[],
     )?;
     ensure_exit(&out, 0)?;
     let json = stdout_json(&out)?;
-    ensure_eq_str(&json, "country", "DE,US", "single-ip")?;
+    ensure_eq_str(&json, "country", "DE,US", "single-country")?;
     ensure(
         json.get("exit_policy").is_none(),
         format!("dry-run tidak boleh memuat exit_policy: {json}"),
@@ -279,6 +283,19 @@ fn dry_run_pcq_dan_validasi_konfigurasi() -> TestResult {
         format!("dry-run tidak boleh memuat protocol_spoof: {json}"),
     )?;
 
+    let out = run_cli_args(&cli_args(&dir, &["run", "--dry-run"]), &[])?;
+    ensure_exit(&out, 0)?;
+    let json = stdout_json(&out)?;
+    ensure_eq_str(&json, "country", "semua kecuali deny-list", "default")?;
+    let out = run_cli_args(&cli_args(&dir, &["run", "-sc", "US", "--dry-run"]), &[])?;
+    ensure_exit(&out, 0)?;
+    let json = stdout_json(&out)?;
+    ensure_eq_str(&json, "country", "US", "-sc")?;
+    let out = run_cli_args(&cli_args(&dir, &["-sc=DE", "--dry-run"]), &[])?;
+    ensure_exit(&out, 0)?;
+    let json = stdout_json(&out)?;
+    ensure_eq_str(&json, "country", "DE", "-sc=")?;
+
     let cases: &[&[&str]] = &[
         &["--pcq-frames", "0"],
         &["--pcq-frames", "1025"],
@@ -292,14 +309,15 @@ fn dry_run_pcq_dan_validasi_konfigurasi() -> TestResult {
         &["--max-workers", "0"],
         &["--heartbeat-interval", "4s"],
         &["--heartbeat-interval", "25h"],
-        &["--mode", "direct", "--single-ip", "DE"],
+        &["--mode", "direct", "--single-country", "DE"],
         &["--mode", "direct", "--exit-policy", "shared"],
         &["--mode", "direct", "--proxy-file", "/tidak-ada.txt"],
-        &["--single-ip", "DE", "--country-seed", "42"],
-        &["--single-ip"],
+        &["--single-country", "DE", "--country-seed", "42"],
+        &["--single-country"],
         &["--respect-deny"],
-        &["--single-ip", "random,US"],
-        &["--single-ip", "XX"],
+        &["--single-country", "random,US"],
+        &["--single-country", "XX"],
+        &["--single-ip", "US"],
         &["--deny-country", "XX"],
         &["--proxy-file", "/tidak-ada-proxies.txt"],
     ];
@@ -352,7 +370,7 @@ fn test_mode_butuh_env_dan_data_dir_eksplisit() -> TestResult {
 fn doctor_menolak_konflik_flag_dan_limit_nol() -> TestResult {
     let dir = TempDir::new("doctor-flags")?;
     let out = run_cli_args(
-        &cli_args(&dir, &["doctor", "--mode", "direct", "--single-ip", "DE"]),
+        &cli_args(&dir, &["doctor", "--mode", "direct", "--single-country", "DE"]),
         &[],
     )?;
     ensure_exit(&out, 2)?;

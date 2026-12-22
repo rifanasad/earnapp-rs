@@ -7,10 +7,10 @@ on:
         description: "Durasi maksimum run (detik; default 21240 = 5j54m, dibatasi sisa waktu job 360 menit)"
         required: false
         default: "21240"
-      single_ip:
-        description: "Negara exit proxy bersama untuk --single-ip (default US)"
+      single_country:
+        description: "Filter negara exit proxy untuk --single-country (opsional; kosong = semua kecuali deny-list, contoh US atau US,DE)"
         required: false
-        default: "US"
+        default: ""
       exclude_proxies:
         description: "Endpoint proxy host:port dipisah koma untuk di-ban sebelum probe (mis. 20.98.234.24:8080)"
         required: false
@@ -76,9 +76,9 @@ jobs:
           mkdir -p "$LIVE_DIR" "$LIVE_DATA"
           chmod 700 "$LIVE_DATA"
           echo "BIN=$GITHUB_WORKSPACE/dist/earnappd" >> "$GITHUB_ENV"
-      - name: Probe exit proxy sesuai single-ip
+      - name: Probe exit proxy sesuai single-country
         env:
-          SINGLE_IP: ${{ inputs.single_ip }}
+          SINGLE_COUNTRY: ${{ inputs.single_country }}
           EXCLUDE_PROXIES: ${{ inputs.exclude_proxies }}
         run: |
           set -uo pipefail
@@ -95,8 +95,13 @@ jobs:
             chmod 600 "$LIVE_DATA/proxies_banned.txt"
             echo "exclude_count=$(wc -l < "$LIVE_DATA/proxies_banned.txt" | tr -d ' ')"
           fi
+          country_label="${SINGLE_COUNTRY:-semua kecuali deny-list}"
+          probe_args=(--data-dir "$LIVE_DATA" probe)
+          if [ -n "${SINGLE_COUNTRY:-}" ]; then
+            probe_args+=(--single-country "$SINGLE_COUNTRY")
+          fi
           rc=0
-          "$BIN" --data-dir "$LIVE_DATA" probe --single-ip "$SINGLE_IP" \
+          "$BIN" "${probe_args[@]}" \
             --concurrency 64 --timeout 8s \
             --export-eligible "$LIVE_DIR/eligible.txt" --json \
             > "$LIVE_DIR/probe.json" 2> "$LIVE_DIR/probe.raw.log" || rc=$?
@@ -115,7 +120,7 @@ jobs:
           fi
           cat "$LIVE_DIR/probe.json" || true
           if [ "$rc" -ne 0 ] || [ ! -s "$LIVE_DIR/eligible.txt" ]; then
-            echo "probe tidak menemukan exit eligible untuk $SINGLE_IP (exit $rc)" >&2
+            echo "probe tidak menemukan exit eligible untuk $country_label (exit $rc)" >&2
             tail -n 20 "$LIVE_DIR/probe.log" >&2 || true
             exit 1
           fi
@@ -152,10 +157,10 @@ jobs:
             tail -n 30 "$LIVE_DIR/register.log" >&2 || true
             exit 1
           fi
-      - name: Jalankan mode proxy single-ip
+      - name: Jalankan mode proxy single-country
         env:
           RUN_SECONDS: ${{ inputs.run_seconds }}
-          SINGLE_IP: ${{ inputs.single_ip }}
+          SINGLE_COUNTRY: ${{ inputs.single_country }}
           MAX_WORKERS: ${{ inputs.max_workers }}
         run: |
           set -euo pipefail
@@ -163,8 +168,8 @@ jobs:
           LIVE_DATA="$RUNNER_TEMP/earnappd-live-data"
           case "$RUN_SECONDS" in ''|*[!0-9]*) echo "run_seconds tidak valid" >&2; exit 2;; esac
           case "$MAX_WORKERS" in ''|*[!0-9]*) echo "max_workers tidak valid" >&2; exit 2;; esac
-          if ! printf '%s' "$SINGLE_IP" | grep -Eq '^([A-Za-z]{2}(,[A-Za-z]{2})*|[Rr][Aa][Nn][Dd][Oo][Mm])$'; then
-            echo "single_ip tidak valid: $SINGLE_IP" >&2
+          if [ -n "${SINGLE_COUNTRY:-}" ] && ! printf '%s' "$SINGLE_COUNTRY" | grep -Eq '^([A-Za-z]{2}(,[A-Za-z]{2})*|[Rr][Aa][Nn][Dd][Oo][Mm])$'; then
+            echo "single_country tidak valid: $SINGLE_COUNTRY" >&2
             exit 2
           fi
           test -s "$LIVE_DATA/nodes.txt"
@@ -184,9 +189,12 @@ jobs:
           echo "run_for=${run_for}s elapsed_before=${elapsed_before}s"
           start=$(date +%s)
           deadline=$(( start + run_for ))
-          "$BIN" --data-dir "$LIVE_DATA" run --single-ip "$SINGLE_IP" \
-            --proxy-file "$LIVE_DIR/eligible.txt" --max-workers "$MAX_WORKERS" \
-            > "$LIVE_DIR/run.raw.log" 2>&1 &
+          run_args=(--data-dir "$LIVE_DATA" run)
+          if [ -n "${SINGLE_COUNTRY:-}" ]; then
+            run_args+=(--single-country "$SINGLE_COUNTRY")
+          fi
+          run_args+=(--proxy-file "$LIVE_DIR/eligible.txt" --max-workers "$MAX_WORKERS")
+          "$BIN" "${run_args[@]}" > "$LIVE_DIR/run.raw.log" 2>&1 &
           pid=$!
           early_declined=0
           while kill -0 "$pid" 2>/dev/null; do
@@ -227,7 +235,7 @@ jobs:
       - name: Tulis ringkasan
         if: always()
         env:
-          SINGLE_IP: ${{ inputs.single_ip }}
+          SINGLE_COUNTRY: ${{ inputs.single_country }}
         run: |
           set -euo pipefail
           LIVE_DIR="$RUNNER_TEMP/earnappd-live"
@@ -261,7 +269,7 @@ jobs:
           jq -n \
             --arg run_id "$GITHUB_RUN_ID" \
             --arg commit "$GITHUB_SHA" \
-            --arg single_ip "$SINGLE_IP" \
+            --arg single_country "$SINGLE_COUNTRY" \
             --arg eligible_endpoints "$eligible_endpoints" \
             --arg probe_exit "$probe_exit" \
             --arg probe_candidates "$probe_candidates" \
@@ -287,7 +295,7 @@ jobs:
               run_id: ($run_id | tonumber),
               commit: $commit,
               mode: "proxy",
-              single_ip: $single_ip,
+              single_country: ($single_country | if length == 0 then null else . end),
               eligible_endpoints: ($eligible_endpoints | split(",") | map(select(length > 0))),
               probe_exit_code: ($probe_exit | if length == 0 then null else tonumber end),
               probe_candidates: ($probe_candidates | if length == 0 then null else tonumber end),
@@ -311,7 +319,7 @@ jobs:
             }' > "$LIVE_DIR/summary.json"
           cat "$LIVE_DIR/summary.json"
           {
-            echo '### live-us (proxy single-ip)'
+            echo '### live-us (proxy single-country)'
             echo '```json'
             cat "$LIVE_DIR/summary.json"
             echo '```'

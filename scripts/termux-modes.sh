@@ -109,7 +109,7 @@ PROBE_OUT=$(EARNAPPD_TEST_MODE=1 "$BIN_DIR/earnappd" --data-dir "$W/probe-dd" pr
   --test-echo "127.0.0.1:$ECHO" --test-sni localhost \
   --test-geo-url "https://localhost:$API/geo" \
   --test-proxy-source "https://localhost:$API/proxies.txt" \
-  --single-ip DE --json --timeout 4s 2>"$W/probe.err")
+  --single-country DE --json --timeout 4s 2>"$W/probe.err")
 CODE=$?
 GEO_REQUESTS=$(grep -c '"event":"geo_request"' "$W/probe/events.jsonl" 2>/dev/null || true)
 if [ "$CODE" -eq 0 ] && [ "$(echo "$PROBE_OUT" | jq -r '.candidates')" = "2" ] \

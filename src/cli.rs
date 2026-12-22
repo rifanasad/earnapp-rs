@@ -13,7 +13,7 @@ use crate::obs::{LogFormat, LogLevel};
     about = "Peer EarnApp/Bright Data mode foreground",
     subcommand_required = true,
     arg_required_else_help = true,
-    after_help = "Contoh:\n  earnappd register --count 1   daftarkan node pertama, buka URL di new_node_urls.txt\n  earnappd                      jalankan peer di foreground (setara `earnappd run`, mode proxy)\n  earnappd run --mode direct    pakai IP perangkat ini tanpa proxy\n  earnappd run --single-ip US   satu exit bersama untuk semua worker\n\nPeer berjalan selama proses hidup; hentikan dengan Ctrl+C (SIGINT) atau SIGTERM."
+    after_help = "Contoh:\n  earnappd register --count 1   daftarkan node pertama, buka URL di new_node_urls.txt\n  earnappd                      jalankan peer di foreground (setara `earnappd run`, mode proxy)\n  earnappd run --mode direct    pakai IP perangkat ini tanpa proxy\n  earnappd run -sc US           batasi exit proxy hanya dari negara US\n\nPeer berjalan selama proses hidup; hentikan dengan Ctrl+C (SIGINT) atau SIGTERM."
 )]
 pub struct Cli {
     /// Direktori data (default $XDG_DATA_HOME/earnappd atau ~/.local/share/earnappd)
@@ -53,7 +53,7 @@ pub struct Cli {
 pub enum Command {
     /// Jalankan peer di foreground sampai Ctrl+C atau SIGTERM
     #[command(
-        after_help = "Contoh:\n  earnappd run                      semua node terdaftar, mode proxy\n  earnappd run --mode direct        IP perangkat ini tanpa proxy\n  earnappd run --single-ip US       satu exit bersama untuk semua worker\n  earnappd run --dry-run            validasi rencana tanpa jaringan"
+        after_help = "Contoh:\n  earnappd run                      semua node terdaftar, mode proxy\n  earnappd run --mode direct        IP perangkat ini tanpa proxy\n  earnappd run --single-country US  batasi exit proxy hanya negara US (alias: -sc)\n  earnappd run --dry-run            validasi rencana tanpa jaringan"
     )]
     Run(RunArgs),
     /// Daftarkan node baru dan catat URL asosiasinya
@@ -101,10 +101,11 @@ pub struct RunArgs {
     /// File pin SPKI SHA-256 (JSON `{host: [base64]}`); opsional, default nonaktif. Lihat ADR-0021.
     #[arg(long, value_name = "PATH", hide = true)]
     pub pin_file: Option<PathBuf>,
-    /// Satu exit bersama untuk semua worker (hanya proxy); nilai berupa kode
-    /// negara ISO alpha-2: CC, CC,CC, atau random
+    /// Batasi exit proxy ke negara tertentu (hanya proxy); nilai berupa kode
+    /// negara ISO alpha-2: CC, CC,CC, atau random. Tanpa flag ini semua negara
+    /// (di luar deny-list) dipakai. Alias singkat: `-sc`.
     #[arg(long, value_name = "COUNTRY")]
-    pub single_ip: Option<String>,
+    pub single_country: Option<String>,
     /// Override interval heartbeat 5s-24h (default dari sdk_config)
     #[arg(long, hide = true)]
     pub heartbeat_interval: Option<DurationValue>,
@@ -198,9 +199,9 @@ pub struct ProbeArgs {
     /// Izinkan endpoint proxy lokal/privat (exit nyata tetap wajib publik dan lolos geo)
     #[arg(long, hide = true)]
     pub allow_local_proxy: bool,
-    /// Filter negara exit (allow-list): CC, CC,CC, atau random
+    /// Filter negara exit (allow-list): CC, CC,CC, atau random. Alias singkat: `-sc`.
     #[arg(long, value_name = "COUNTRY")]
-    pub single_ip: Option<String>,
+    pub single_country: Option<String>,
     /// Tulis proxy eligible ke file (satu URL per baris, izin 600)
     #[arg(long, hide = true, value_name = "PATH")]
     pub export_eligible: Option<PathBuf>,
@@ -236,9 +237,10 @@ pub struct DoctorArgs {
     /// Izinkan endpoint proxy lokal/privat (exit nyata tetap wajib publik dan lolos geo)
     #[arg(long, hide = true)]
     pub allow_local_proxy: bool,
-    /// Filter negara exit untuk --mode proxy (allow-list): CC, CC,CC, atau random
+    /// Filter negara exit untuk --mode proxy (allow-list): CC, CC,CC, atau random.
+    /// Alias singkat: `-sc`.
     #[arg(long, value_name = "COUNTRY")]
-    pub single_ip: Option<String>,
+    pub single_country: Option<String>,
     /// Probe hanya N kandidat proxy pertama (default 3)
     #[arg(long, default_value_t = 3, hide = true)]
     pub limit: usize,
@@ -269,15 +271,32 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
-    let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
+    let args = args
+        .into_iter()
+        .map(Into::into)
+        .map(|arg| {
+            let Some(text) = arg.to_str() else {
+                return arg;
+            };
+            if text == "-sc" {
+                return OsString::from("--single-country");
+            }
+            if let Some(value) = text.strip_prefix("-sc=") {
+                return OsString::from(format!("--single-country={value}"));
+            }
+            arg
+        })
+        .collect::<Vec<_>>();
     if args.iter().skip(1).any(is_subcommand) {
         return args;
     }
     let has_legacy = args.iter().skip(1).any(|arg| {
-        matches!(
-            arg.to_str(),
-            Some("-n" | "--nodes" | "--new" | "--single-ip" | "--direct")
-        )
+        arg.to_str().is_some_and(|text| {
+            matches!(
+                text,
+                "-n" | "--nodes" | "--new" | "--single-country" | "--direct"
+            ) || text.starts_with("--single-country=")
+        })
     });
     let asks_help_or_version = args.iter().skip(1).any(|arg| {
         matches!(
@@ -388,13 +407,37 @@ mod tests {
     }
 
     #[test]
-    fn doctor_menerima_flag_proxy_single_ip_dan_limit() {
+    fn alias_sc_dinormalkan_ke_single_country() {
+        let normalized = normalize_legacy_args(["earnappd", "run", "-sc", "US"]);
+        let cli = Cli::try_parse_from(normalized).expect("cli");
+        let Command::Run(args) = cli.command else {
+            panic!("command harus run");
+        };
+        assert_eq!(args.single_country.as_deref(), Some("US"));
+        let normalized = normalize_legacy_args(["earnappd", "-sc=DE", "--dry-run"]);
+        let cli = Cli::try_parse_from(normalized).expect("cli");
+        let Command::Run(args) = cli.command else {
+            panic!("command harus run");
+        };
+        assert_eq!(args.single_country.as_deref(), Some("DE"));
+        assert!(args.dry_run);
+        let normalized = normalize_legacy_args(["earnappd", "-sc=US", "--help"]);
+        let error = Cli::try_parse_from(normalized).expect_err("help ditampilkan");
+        assert_eq!(error.exit_code(), 0);
+        assert!(error.to_string().contains("--single-country"));
+        let normalized = normalize_legacy_args(["earnappd", "run", "--single-ip", "US"]);
+        let error = Cli::try_parse_from(normalized).expect_err("flag lama ditolak");
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn doctor_menerima_flag_proxy_single_country_dan_limit() {
         let cli = Cli::try_parse_from([
             "earnappd",
             "doctor",
             "--mode",
             "proxy",
-            "--single-ip",
+            "--single-country",
             "DE",
             "--proxy-file",
             "/tmp/proxies.txt",
@@ -405,7 +448,7 @@ mod tests {
         let Command::Doctor(args) = cli.command else {
             panic!("command harus doctor");
         };
-        assert_eq!(args.single_ip.as_deref(), Some("DE"));
+        assert_eq!(args.single_country.as_deref(), Some("DE"));
         assert_eq!(args.limit, 5);
         assert_eq!(
             args.proxy_file.as_deref(),
@@ -416,7 +459,7 @@ mod tests {
             panic!("command harus doctor");
         };
         assert_eq!(args.limit, 3);
-        assert!(args.single_ip.is_none());
+        assert!(args.single_country.is_none());
         assert!(args.proxy_file.is_none());
     }
 }

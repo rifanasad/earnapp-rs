@@ -6,7 +6,7 @@ use common::daemon::{daemon_args, write_nodes, write_nodes_many, Daemon};
 use common::mock::{Mock, MockOptions};
 use common::util::{block_on, ensure, ensure_true, fail, tail, TempDir, TestResult};
 
-async fn wait_shared_routes(daemon: &Daemon, expected: &str, limit: Duration) -> TestResult<()> {
+async fn wait_route_sessions(daemon: &Daemon, expected: &str, limit: Duration) -> TestResult<()> {
     let deadline = tokio::time::Instant::now() + limit;
     let needle = format!("route={expected}");
     loop {
@@ -20,7 +20,7 @@ async fn wait_shared_routes(daemon: &Daemon, expected: &str, limit: Duration) ->
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(fail(format!(
-                "route shared tidak konvergen ke {expected} (terlihat {count}, butuh 2): {}",
+                "route {expected} belum terlihat pada 2 sesi (terlihat {count}): {}",
                 tail(&log, 2000)
             )));
         }
@@ -43,17 +43,17 @@ async fn wait_log(daemon: &Daemon, needle: &str, limit: Duration) -> TestResult<
 }
 
 #[test]
-fn shared_exit_merotasi_semua_worker_saat_decline() -> TestResult {
+fn decline_memban_exit_dan_worker_berotasi_ke_exit_lain() -> TestResult {
     block_on(async {
         let mock = Mock::start(MockOptions::new("decline_and_rotate")).await?;
-        let data = TempDir::new("shared")?;
+        let data = TempDir::new("decline-rotate")?;
         write_nodes_many(data.path(), 2)?;
         let args = daemon_args(
             data.path(),
             mock.ready(),
             "proxy",
             true,
-            &["--single-ip", "DE"],
+            &["--single-country", "DE"],
         );
         let mut daemon = Daemon::spawn(&args, true)?;
         mock.wait_events("decline_closed", 1, Duration::from_secs(25))
@@ -77,8 +77,10 @@ fn shared_exit_merotasi_semua_worker_saat_decline() -> TestResult {
             banned_line.contains('#'),
             format!("ban baru harus ber-timestamp: {banned_line}"),
         )?;
-        // Bukti route shared pasca-rotasi diambil dari log foreground (tanpa state.json):
-        // kedua worker harus reconnect lewat exit lain yang tidak di-ban.
+        // Bukti route pasca-rotasi diambil dari log foreground (tanpa state.json):
+        // worker yang ditolak mem-ban exit-nya lalu reconnect lewat exit lain;
+        // worker kedua sudah memakai exit yang sama (negara DE) sehingga kedua sesi
+        // tercatat lewat exit yang tidak di-ban.
         let ready = mock.ready();
         let http = format!("http://127.0.0.1:{}", ready.proxy_http);
         let socks = format!("socks5://127.0.0.1:{}", ready.proxy_socks);
@@ -93,7 +95,49 @@ fn shared_exit_merotasi_semua_worker_saat_decline() -> TestResult {
             !expected.contains(&banned),
             format!("route {expected} memuat banned {banned}"),
         )?;
-        wait_shared_routes(&daemon, &expected, Duration::from_secs(15)).await?;
+        wait_route_sessions(&daemon, &expected, Duration::from_secs(15)).await?;
+        daemon.signal("TERM").await?;
+        let status = daemon.wait_exit(Duration::from_secs(10)).await?;
+        ensure(
+            status.code() == Some(0),
+            format!("exit {:?}; {}", status.code(), daemon.diagnostics()),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+fn single_country_memakai_beberapa_exit_dalam_negara_yang_sama() -> TestResult {
+    block_on(async {
+        let mock = Mock::start(MockOptions::new("happy_path")).await?;
+        let data = TempDir::new("single-country")?;
+        write_nodes_many(data.path(), 2)?;
+        let args = daemon_args(
+            data.path(),
+            mock.ready(),
+            "proxy",
+            true,
+            &["--single-country", "DE"],
+        );
+        let mut daemon = Daemon::spawn(&args, true)?;
+        let done = mock
+            .wait_events("agent_done", 2, Duration::from_secs(30))
+            .await?;
+        for event in &done {
+            ensure_true(event, "ok", "agent_done")?;
+        }
+        let log = daemon.stderr();
+        let ready = mock.ready();
+        let http_route = format!("http://127.0.0.1:{}", ready.proxy_http);
+        let socks_route = format!("socks5://127.0.0.1:{}", ready.proxy_socks);
+        ensure(
+            log.contains(&format!("route={http_route}")),
+            format!("worker tidak memakai exit HTTP DE: {}", tail(&log, 2000)),
+        )?;
+        ensure(
+            log.contains(&format!("route={socks_route}")),
+            format!("worker tidak memakai exit SOCKS DE: {}", tail(&log, 2000)),
+        )?;
         daemon.signal("TERM").await?;
         let status = daemon.wait_exit(Duration::from_secs(10)).await?;
         ensure(

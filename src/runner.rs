@@ -143,7 +143,7 @@ pub async fn run(config: RunConfig, logger: Arc<Logger>) -> Result<()> {
                 exits = verified;
                 let selected = select_exit(&exits, &config.country).ok_or_else(|| {
                     AppError::Runtime(
-                        "tidak ada proxy eligible; jalankan `earnappd probe` untuk memeriksa kandidat, longgarkan `--single-ip`, atau gunakan `earnappd run --mode direct`"
+                        "tidak ada proxy eligible; jalankan `earnappd probe` untuk memeriksa kandidat, longgarkan `--single-country`, atau gunakan `earnappd run --mode direct`"
                             .to_owned(),
                     )
                 })?;
@@ -153,11 +153,13 @@ pub async fn run(config: RunConfig, logger: Arc<Logger>) -> Result<()> {
         };
         let pool = match config.mode {
             Mode::Direct => None,
+            // Routing per worker: `--single-country` hanya membatasi negara exit,
+            // bukan memaksa semua worker memakai IP yang sama.
             Mode::Proxy => Some(Arc::new(PoolManager::new(
                 exits.clone(),
                 selected_exit
                     .ok_or_else(|| AppError::Runtime("exit awal tidak tersedia".to_owned()))?,
-                config.shared_exit,
+                false,
                 config.test_mode,
                 config.country.clone(),
             )?)),
@@ -411,19 +413,18 @@ pub async fn run(config: RunConfig, logger: Arc<Logger>) -> Result<()> {
 
 fn route_for_worker(
     id: usize,
-    shared: &Route,
+    fallback: &Route,
     exits: &[VerifiedExit],
     config: &RunConfig,
 ) -> Route {
-    match (config.mode, config.shared_exit) {
-        (Mode::Direct, _) => Route::Direct,
-        (Mode::Proxy, true) => shared.clone(),
-        (Mode::Proxy, false) if config.country.is_random() => select_exit(exits, &config.country)
+    match config.mode {
+        Mode::Direct => Route::Direct,
+        Mode::Proxy if config.country.is_random() => select_exit(exits, &config.country)
             .map(|exit| Route::Proxy(exit.candidate))
-            .unwrap_or_else(|| shared.clone()),
-        (Mode::Proxy, false) => exits
+            .unwrap_or_else(|| fallback.clone()),
+        Mode::Proxy => exits
             .get(id % exits.len().max(1))
             .map(|exit| Route::Proxy(exit.candidate.clone()))
-            .unwrap_or_else(|| shared.clone()),
+            .unwrap_or_else(|| fallback.clone()),
     }
 }

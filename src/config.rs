@@ -66,7 +66,6 @@ pub struct RunConfig {
     pub pin_file: Option<PathBuf>,
     pub auto_proxy: bool,
     pub country: CountryPolicy,
-    pub shared_exit: bool,
     pub heartbeat: Option<Duration>,
     pub dry_run: bool,
     pub test_mode: bool,
@@ -100,16 +99,17 @@ impl RunConfig {
             return Err(AppError::Config("--max-workers harus >= 1".to_owned()));
         }
         let mode = if args.direct { Mode::Direct } else { args.mode };
-        let shared_exit = args.single_ip.is_some();
         if matches!(mode, Mode::Direct)
-            && (args.proxy_file.is_some() || args.allow_local_proxy || shared_exit)
+            && (args.proxy_file.is_some()
+                || args.allow_local_proxy
+                || args.single_country.is_some())
         {
             return Err(AppError::Config(
-                "--mode direct konflik dengan --proxy-file/--allow-local-proxy/--single-ip"
+                "--mode direct konflik dengan --proxy-file/--allow-local-proxy/--single-country"
                     .to_owned(),
             ));
         }
-        let country = CountryPolicy::new(args.single_ip.as_deref())?;
+        let country = CountryPolicy::new(args.single_country.as_deref())?;
         let mut auto_proxy = matches!(mode, Mode::Proxy);
         let proxy_file = match mode {
             Mode::Proxy => {
@@ -167,7 +167,6 @@ impl RunConfig {
             pin_file: args.pin_file,
             auto_proxy,
             country,
-            shared_exit,
             heartbeat: args.heartbeat_interval.map(|value| value.0),
             dry_run: args.dry_run,
             test_mode: args.test_mode,

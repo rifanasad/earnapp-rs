@@ -199,7 +199,7 @@ async fn probe_one(
         }
     };
     // ADR-0047/0052: negara exit wajib diverifikasi lewat provider geo nyata dan
-    // harus lolos kebijakan negara (`--single-ip`). Flag kualitas IP (`hosting`/
+    // harus lolos kebijakan negara (`--single-country`). Flag kualitas IP (`hosting`/
     // `proxy`/`vpn`/`tor`/`relay`) tidak menolak di klien; keputusan akhir tetap
     // di gerbang server EarnApp.
     let Some(budget) = remaining(deadline) else {

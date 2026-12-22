@@ -245,7 +245,7 @@ fn geo_gate_negara_mengabaikan_flag_kualitas() -> TestResult {
             let args = probe_args(
                 data.path(),
                 mock.ready(),
-                &["--single-ip", "DE", "--limit", "1"],
+                &["--single-country", "DE", "--limit", "1"],
             );
             let out = run_cli_args(&args, &[("EARNAPPD_TEST_MODE", "1")])?;
             ensure_exit(&out, 0).map_err(|error| fail(format!("{mode}: {error}")))?;
@@ -271,7 +271,7 @@ fn geo_gate_negara_mengabaikan_flag_kualitas() -> TestResult {
             let args = probe_args(
                 data.path(),
                 mock.ready(),
-                &["--single-ip", "DE", "--limit", "1"],
+                &["--single-country", "DE", "--limit", "1"],
             );
             let out = run_cli_args(&args, &[("EARNAPPD_TEST_MODE", "1")])?;
             ensure_exit(&out, 4).map_err(|error| fail(format!("{mode}: {error}")))?;

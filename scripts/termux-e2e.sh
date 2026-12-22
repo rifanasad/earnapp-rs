@@ -57,7 +57,7 @@ for subcommand in run register probe doctor migrate; do
   "$WORK/earnappd" "$subcommand" --help >/dev/null
 done
 "$WORK/earnappd" run --help | grep -q -- '--mode'
-"$WORK/earnappd" run --help | grep -q -- '--single-ip'
+"$WORK/earnappd" run --help | grep -q -- '--single-country'
 if "$WORK/earnappd" run --help | grep -q -- '--country'; then
   echo "flag --country sudah dihapus dari run" >&2
   exit 1
@@ -113,11 +113,11 @@ if [ "$bare_code" -ne 4 ] || ! printf '%s' "$bare_err" | grep -q "node belum ter
   echo "bare run: exit $bare_code, output: $bare_err" >&2
   exit 1
 fi
-expect_exit 2 "$WORK/earnappd" --data-dir "$DATA" run --mode direct --single-ip US --dry-run
-expect_exit 2 "$WORK/earnappd" --data-dir "$DATA" run --single-ip DE --country-seed 42 --dry-run
+expect_exit 2 "$WORK/earnappd" --data-dir "$DATA" run --mode direct --single-country US --dry-run
+expect_exit 2 "$WORK/earnappd" --data-dir "$DATA" run --single-country DE --country-seed 42 --dry-run
 expect_exit 2 "$WORK/earnappd" --data-dir "$DATA" run --respect-deny --dry-run
-expect_exit 2 "$WORK/earnappd" --data-dir "$DATA" run --single-ip random,US --dry-run
-expect_exit 2 "$WORK/earnappd" --data-dir "$DATA" run --single-ip --dry-run
+expect_exit 2 "$WORK/earnappd" --data-dir "$DATA" run --single-country random,US --dry-run
+expect_exit 2 "$WORK/earnappd" --data-dir "$DATA" run --single-country --dry-run
 expect_exit 2 "$WORK/earnappd" --data-dir "$DATA" run --shutdown-grace 10 --dry-run
 expect_exit 2 "$WORK/earnappd" --data-dir "$DATA" run --mode proxy --dry-run --test-mode
 expect_exit 2 "$WORK/earnappd" --data-dir "$DATA" run --mode proxy --dry-run --proxy-file "$DATA/tidak-ada"
@@ -134,7 +134,9 @@ env -u EARNAPPD_DATA_DIR -u XDG_DATA_HOME HOME="$DATA/home" \
 jq -e --arg expected "$DATA/home/.local/share/earnappd" '.data_dir == $expected' "$WORK/home-plan.json" >/dev/null
 
 printf '%s\n' "sdk-node-0123456789abcdef0123456789abcdef" > "$WORK/alias-nodes.txt"
-"$WORK/earnappd" --data-dir "$DATA" -n "$WORK/alias-nodes.txt" --single-ip US \
+"$WORK/earnappd" --data-dir "$DATA" run --single-country US --dry-run > "$WORK/country-plan.json"
+jq -e '.country == "US" and (has("exit_policy") | not)' "$WORK/country-plan.json" >/dev/null
+"$WORK/earnappd" --data-dir "$DATA" -n "$WORK/alias-nodes.txt" -sc US \
   --dry-run > "$WORK/alias-plan.json"
 jq -e --arg nodes "$WORK/alias-nodes.txt" \
   '.nodes_file == $nodes and .nodes_registered == 1 and .country == "US" and (has("exit_policy") | not)' \
@@ -159,6 +161,6 @@ SIZE=$(stat -c %s "$WORK/earnappd")
 SHA=$(sha256sum "$WORK/earnappd" | cut -d' ' -f1)
 mkdir -p "$(dirname "$EVIDENCE_FILE")"
 jq -n --arg run "$RUN_ID" --arg size "$SIZE" --arg sha "$SHA" \
-  '{schema:1,run_id:$run,status:"passed",checks:["sha256","elf","all_help","help_ringkas","version","bare_run_guidance","exit_codes","doctor_help","direct_dry_run","auto_proxy_dry_run","spoof_flag_removed","removed_flags_rejected","cli_conflicts","duration_validation","precedence","legacy_aliases","single_ip_flag","nodes_file_guard","no_daemon_cli","doctor_offline_removed","dry_run_no_writes","test_mode_guard","explicit_proxy_file_guard","threads_flag","threads_env","max_workers_flag","max_workers_env","max_tunnels_flag","advanced_hidden_flags"],size_bytes:($size|tonumber),sha256:$sha}' \
+  '{schema:1,run_id:$run,status:"passed",checks:["sha256","elf","all_help","help_ringkas","version","bare_run_guidance","exit_codes","doctor_help","direct_dry_run","auto_proxy_dry_run","spoof_flag_removed","removed_flags_rejected","cli_conflicts","duration_validation","precedence","legacy_aliases","single_country_flag","nodes_file_guard","no_daemon_cli","doctor_offline_removed","dry_run_no_writes","test_mode_guard","explicit_proxy_file_guard","threads_flag","threads_env","max_workers_flag","max_workers_env","max_tunnels_flag","advanced_hidden_flags"],size_bytes:($size|tonumber),sha256:$sha}' \
   > "$EVIDENCE_FILE"
 echo "Termux E2E fondasi lulus; bukti: $EVIDENCE_FILE"

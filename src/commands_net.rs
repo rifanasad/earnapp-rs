@@ -84,7 +84,7 @@ pub async fn probe(args: &ProbeArgs, data_dir: &Path, logger: &Logger) -> Result
     let endpoints = Endpoints::from_test(&args.test, args.test_mode)?;
     let tls = TlsConfig::new(args.test.test_ca.as_deref())
         .map_err(|error| AppError::Runtime(error.to_string()))?;
-    let policy = CountryPolicy::new(args.single_ip.as_deref())?;
+    let policy = CountryPolicy::new(args.single_country.as_deref())?;
     let (proxy_file, auto_proxy) = proxy_source(args, data_dir)?;
     let mut discovery = discover(
         &DataDir::new(data_dir.to_path_buf()),
@@ -132,7 +132,8 @@ pub async fn probe(args: &ProbeArgs, data_dir: &Path, logger: &Logger) -> Result
     }
     if verified.is_empty() {
         return Err(AppError::Runtime(
-            "tidak ada proxy eligible; periksa koneksi, --proxy-file, atau --single-ip".to_owned(),
+            "tidak ada proxy eligible; periksa koneksi, --proxy-file, atau --single-country"
+                .to_owned(),
         ));
     }
     Ok(())
@@ -140,10 +141,10 @@ pub async fn probe(args: &ProbeArgs, data_dir: &Path, logger: &Logger) -> Result
 
 pub async fn doctor(args: &DoctorArgs, data_dir: &Path, logger: &Logger) -> Result<()> {
     if matches!(args.mode, Mode::Direct)
-        && (args.proxy_file.is_some() || args.allow_local_proxy || args.single_ip.is_some())
+        && (args.proxy_file.is_some() || args.allow_local_proxy || args.single_country.is_some())
     {
         return Err(AppError::Config(
-            "--proxy-file/--allow-local-proxy/--single-ip hanya untuk --mode proxy".to_owned(),
+            "--proxy-file/--allow-local-proxy/--single-country hanya untuk --mode proxy".to_owned(),
         ));
     }
     if args.limit == 0 {
@@ -164,7 +165,7 @@ pub async fn doctor(args: &DoctorArgs, data_dir: &Path, logger: &Logger) -> Resu
     match args.mode {
         Mode::Direct => preflight(&endpoints, &tls).await?,
         Mode::Proxy => {
-            let policy = CountryPolicy::new(args.single_ip.as_deref())?;
+            let policy = CountryPolicy::new(args.single_country.as_deref())?;
             let (proxy_file, auto_proxy) = explicit_or_default(args.proxy_file.as_ref(), data_dir)?;
             let mut discovery = discover(
                 &DataDir::new(data_dir.to_path_buf()),
@@ -191,8 +192,8 @@ pub async fn doctor(args: &DoctorArgs, data_dir: &Path, logger: &Logger) -> Resu
             .await;
             eligible = Some(report.eligible);
             if verified.is_empty() {
-                let message = if args.single_ip.is_some() {
-                    "tidak ada proxy eligible; periksa koneksi, --proxy-file, atau --single-ip"
+                let message = if args.single_country.is_some() {
+                    "tidak ada proxy eligible; periksa koneksi, --proxy-file, atau --single-country"
                 } else {
                     "tidak ada proxy eligible"
                 };
