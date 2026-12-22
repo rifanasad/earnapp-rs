@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       run_seconds:
-        description: "Durasi run (detik; default 21240 = 5j54m, sisa margin dari batas job 360 menit)"
+        description: "Durasi maksimum run (detik; default 21240 = 5j54m, dibatasi sisa waktu job 360 menit)"
         required: false
         default: "21240"
+      single_ip:
+        description: "Negara exit proxy bersama untuk --single-ip (default US)"
+        required: false
+        default: "US"
       max_workers:
         description: "Maks worker aktif"
         required: false
@@ -59,6 +63,7 @@ jobs:
       - name: Siapkan binary dan direktori data
         run: |
           set -euo pipefail
+          date +%s > "$RUNNER_TEMP/live_job_start"
           LIVE_DIR="$RUNNER_TEMP/earnappd-live"
           LIVE_DATA="$RUNNER_TEMP/earnappd-live-data"
           test -f dist/earnappd
@@ -67,26 +72,32 @@ jobs:
           mkdir -p "$LIVE_DIR" "$LIVE_DATA"
           chmod 700 "$LIVE_DATA"
           echo "BIN=$GITHUB_WORKSPACE/dist/earnappd" >> "$GITHUB_ENV"
-      - name: Cek negara egress
+      - name: Probe exit proxy sesuai single-ip
+        env:
+          SINGLE_IP: ${{ inputs.single_ip }}
         run: |
           set -uo pipefail
           LIVE_DIR="$RUNNER_TEMP/earnappd-live"
           LIVE_DATA="$RUNNER_TEMP/earnappd-live-data"
           rc=0
-          "$BIN" --data-dir "$LIVE_DATA" doctor --mode direct --egress-ip --json \
-            > "$LIVE_DIR/doctor.json" 2> "$LIVE_DIR/doctor.err" || rc=$?
-          echo "$rc" > "$LIVE_DIR/doctor_exit_code"
-          if [ "$rc" -ne 0 ]; then
-            echo "doctor gagal exit $rc" >&2
-            tail -n 20 "$LIVE_DIR/doctor.err" >&2 || true
-          else
-            cat "$LIVE_DIR/doctor.json"
-            country=$(jq -r '.country // empty' "$LIVE_DIR/doctor.json")
-            if [ "$country" != "US" ]; then
-              echo "negara egress bukan US: ${country:-tidak diketahui}" >&2
-              exit 1
-            fi
+          "$BIN" --data-dir "$LIVE_DATA" probe --single-ip "$SINGLE_IP" \
+            --concurrency 64 --timeout 8s \
+            --export-eligible "$LIVE_DIR/eligible.txt" --json \
+            > "$LIVE_DIR/probe.json" 2> "$LIVE_DIR/probe.raw.log" || rc=$?
+          echo "$rc" > "$LIVE_DIR/probe_exit_code"
+          sed -E \
+            -e 's/sdk-node-[0-9a-fA-F]{32}/sdk-node-REDACTED/g' \
+            -e 's/sdk-node-…[0-9a-fA-F]{4}/sdk-node-REDACTED/g' \
+            -e 's#https://earnapp\.com/r/[^[:space:]]+#https://earnapp.com/r/REDACTED#g' \
+            "$LIVE_DIR/probe.raw.log" > "$LIVE_DIR/probe.log"
+          rm -f "$LIVE_DIR/probe.raw.log"
+          cat "$LIVE_DIR/probe.json" || true
+          if [ "$rc" -ne 0 ] || [ ! -s "$LIVE_DIR/eligible.txt" ]; then
+            echo "probe tidak menemukan exit eligible untuk $SINGLE_IP (exit $rc)" >&2
+            tail -n 20 "$LIVE_DIR/probe.log" >&2 || true
+            exit 1
           fi
+          echo "exit_proxy_eligible=$(wc -l < "$LIVE_DIR/eligible.txt" | tr -d ' ')"
       - name: Siapkan node
         env:
           NODES_B64: ${{ secrets.EARNAPPD_NODES_B64 }}
@@ -118,9 +129,10 @@ jobs:
             tail -n 30 "$LIVE_DIR/register.log" >&2 || true
             exit 1
           fi
-      - name: Jalankan mode direct
+      - name: Jalankan mode proxy single-ip
         env:
           RUN_SECONDS: ${{ inputs.run_seconds }}
+          SINGLE_IP: ${{ inputs.single_ip }}
           MAX_WORKERS: ${{ inputs.max_workers }}
         run: |
           set -euo pipefail
@@ -128,55 +140,117 @@ jobs:
           LIVE_DATA="$RUNNER_TEMP/earnappd-live-data"
           case "$RUN_SECONDS" in ''|*[!0-9]*) echo "run_seconds tidak valid" >&2; exit 2;; esac
           case "$MAX_WORKERS" in ''|*[!0-9]*) echo "max_workers tidak valid" >&2; exit 2;; esac
+          if ! printf '%s' "$SINGLE_IP" | grep -Eq '^([A-Za-z]{2}(,[A-Za-z]{2})*|[Rr][Aa][Nn][Dd][Oo][Mm])$'; then
+            echo "single_ip tidak valid: $SINGLE_IP" >&2
+            exit 2
+          fi
           test -s "$LIVE_DATA/nodes.txt"
+          test -s "$LIVE_DIR/eligible.txt"
+          job_start=$(cat "$RUNNER_TEMP/live_job_start")
+          elapsed_before=$(( $(date +%s) - job_start ))
+          max_by_job=$(( 360 * 60 - elapsed_before - 180 ))
+          run_for=$RUN_SECONDS
+          if [ "$max_by_job" -lt "$run_for" ]; then
+            run_for=$max_by_job
+          fi
+          if [ "$run_for" -lt 30 ]; then
+            echo "sisa waktu job tidak cukup untuk run (${run_for}s)" >&2
+            exit 1
+          fi
+          printf '%s\n' "$run_for" > "$LIVE_DIR/run_planned_seconds"
+          echo "run_for=${run_for}s elapsed_before=${elapsed_before}s"
           start=$(date +%s)
+          deadline=$(( start + run_for ))
+          "$BIN" --data-dir "$LIVE_DATA" run --single-ip "$SINGLE_IP" \
+            --proxy-file "$LIVE_DIR/eligible.txt" --max-workers "$MAX_WORKERS" \
+            > "$LIVE_DIR/run.raw.log" 2>&1 &
+          pid=$!
+          early_declined=0
+          while kill -0 "$pid" 2>/dev/null; do
+            if grep -q 'tunnel_init_decline' "$LIVE_DIR/run.raw.log" 2>/dev/null; then
+              sleep 1
+              kill -TERM "$pid" 2>/dev/null || true
+              early_declined=1
+              break
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              kill -TERM "$pid" 2>/dev/null || true
+              break
+            fi
+            sleep 5
+          done
+          for _ in $(seq 1 30); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+          done
+          if kill -0 "$pid" 2>/dev/null; then
+            kill -KILL "$pid" 2>/dev/null || true
+          fi
           rc=0
-          timeout --preserve-status --signal=TERM --kill-after=30s "${RUN_SECONDS}s" \
-            "$BIN" --data-dir "$LIVE_DATA" run --mode direct \
-            --max-workers "$MAX_WORKERS" > "$LIVE_DIR/run.raw.log" 2>&1 || rc=$?
+          wait "$pid" || rc=$?
           end=$(date +%s)
           printf '%s\n' "$rc" > "$LIVE_DIR/exit_code"
           printf '%s\n' "$((end - start))" > "$LIVE_DIR/elapsed_seconds"
+          printf '%s\n' "$early_declined" > "$LIVE_DIR/early_declined"
           sed -E \
             -e 's/sdk-node-[0-9a-fA-F]{32}/sdk-node-REDACTED/g' \
             -e 's/sdk-node-…[0-9a-fA-F]{4}/sdk-node-REDACTED/g' \
             -e 's#https://earnapp\.com/r/[^[:space:]]+#https://earnapp.com/r/REDACTED#g' \
             "$LIVE_DIR/run.raw.log" > "$LIVE_DIR/run.log"
           rm -f "$LIVE_DIR/run.raw.log"
-          echo "exit_code=$rc elapsed_seconds=$((end - start))"
+          echo "exit_code=$rc elapsed_seconds=$((end - start)) early_declined=$early_declined"
           tail -n 80 "$LIVE_DIR/run.log" || true
           case "$rc" in 0|143) ;; *) exit "$rc";; esac
       - name: Tulis ringkasan
         if: always()
+        env:
+          SINGLE_IP: ${{ inputs.single_ip }}
         run: |
           set -euo pipefail
           LIVE_DIR="$RUNNER_TEMP/earnappd-live"
           LIVE_DATA="$RUNNER_TEMP/earnappd-live-data"
           mkdir -p "$LIVE_DIR"
-          for file in doctor.json doctor.err register.log run.log; do
+          for file in probe.json probe.log register.log run.log; do
             [ -f "$LIVE_DIR/$file" ] || : > "$LIVE_DIR/$file"
           done
-          exit_code=$(cat "$LIVE_DIR/exit_code" 2>/dev/null || true)
-          elapsed=$(cat "$LIVE_DIR/elapsed_seconds" 2>/dev/null || true)
-          doctor_exit=$(cat "$LIVE_DIR/doctor_exit_code" 2>/dev/null || true)
+          probe_exit=$(cat "$LIVE_DIR/probe_exit_code" 2>/dev/null || true)
+          probe_candidates=$(jq -r '.candidates // empty' "$LIVE_DIR/probe.json" 2>/dev/null || true)
+          probe_eligible=$(jq -r '.eligible // empty' "$LIVE_DIR/probe.json" 2>/dev/null || true)
+          probe_by_country=$(jq -c '.by_country // empty' "$LIVE_DIR/probe.json" 2>/dev/null || true)
+          probe_rejected=$(jq -c '.rejected // empty' "$LIVE_DIR/probe.json" 2>/dev/null || true)
           register_exit=$(cat "$LIVE_DIR/register_exit_code" 2>/dev/null || true)
           node_source=$(cat "$LIVE_DIR/node_source" 2>/dev/null || true)
           nodes=$(grep -c '^sdk-node-' "$LIVE_DATA/nodes.txt" 2>/dev/null || true)
-          country=$(jq -r '.country // empty' "$LIVE_DIR/doctor.json" 2>/dev/null || true)
+          run_planned=$(cat "$LIVE_DIR/run_planned_seconds" 2>/dev/null || true)
+          exit_code=$(cat "$LIVE_DIR/exit_code" 2>/dev/null || true)
+          elapsed=$(cat "$LIVE_DIR/elapsed_seconds" 2>/dev/null || true)
+          early_declined=$(cat "$LIVE_DIR/early_declined" 2>/dev/null || echo 0)
           connections=$(grep -c 'sesi kontrol terhubung' "$LIVE_DIR/run.log" || true)
           heartbeats=$(grep -c 'heartbeat dikirim' "$LIVE_DIR/run.log" || true)
           declines=$(grep -c 'tunnel_init_decline' "$LIVE_DIR/run.log" || true)
           reg_rejected=$(grep -c 'registrasi permanen ditolak' "$LIVE_DIR/run.log" || true)
           session_failed=$(grep -c 'sesi worker gagal' "$LIVE_DIR/run.log" || true)
+          decline_line=$(grep 'tunnel_init_decline' "$LIVE_DIR/run.log" | tail -n 1 || true)
+          decline_reason=$(printf '%s' "$decline_line" | sed -n 's/.*reason=\([^ ]*\).*/\1/p')
+          route_line=$(grep 'sesi kontrol terhubung' "$LIVE_DIR/run.log" | tail -n 1 || true)
+          exit_route=$(printf '%s' "$route_line" | sed -n 's/.*route=\([^ ]*\).*/\1/p')
           jq -n \
             --arg run_id "$GITHUB_RUN_ID" \
             --arg commit "$GITHUB_SHA" \
-            --arg country "$country" \
+            --arg single_ip "$SINGLE_IP" \
+            --arg probe_exit "$probe_exit" \
+            --arg probe_candidates "$probe_candidates" \
+            --arg probe_eligible "$probe_eligible" \
+            --arg probe_by_country "$probe_by_country" \
+            --arg probe_rejected "$probe_rejected" \
             --arg node_source "$node_source" \
-            --arg doctor_exit "$doctor_exit" \
             --arg register_exit "$register_exit" \
+            --arg run_planned "$run_planned" \
             --arg exit_code "$exit_code" \
-            --arg elapsed_seconds "$elapsed" \
+            --arg elapsed "$elapsed" \
+            --arg early_declined "$early_declined" \
+            --arg decline_reason "$decline_reason" \
+            --arg exit_route "$exit_route" \
             --argjson nodes "${nodes:-0}" \
             --argjson connections "${connections:-0}" \
             --argjson heartbeats "${heartbeats:-0}" \
@@ -184,27 +258,40 @@ jobs:
             --argjson reg_rejected "${reg_rejected:-0}" \
             --argjson session_failed "${session_failed:-0}" \
             '{
-              schema: 1,
+              schema: 2,
               run_id: ($run_id | tonumber),
               commit: $commit,
-              country: $country,
+              mode: "proxy",
+              single_ip: $single_ip,
+              probe_exit_code: ($probe_exit | if length == 0 then null else tonumber end),
+              probe_candidates: ($probe_candidates | if length == 0 then null else tonumber end),
+              probe_eligible: ($probe_eligible | if length == 0 then null else tonumber end),
+              probe_by_country: ($probe_by_country | if length == 0 then null else fromjson end),
+              probe_rejected: ($probe_rejected | if length == 0 then null else fromjson end),
               node_source: $node_source,
-              doctor_exit_code: ($doctor_exit | if length == 0 then null else tonumber end),
               register_exit_code: ($register_exit | if length == 0 then null else tonumber end),
               nodes_registered: $nodes,
+              run_planned_seconds: ($run_planned | if length == 0 then null else tonumber end),
               exit_code: ($exit_code | if length == 0 then null else tonumber end),
-              elapsed_seconds: ($elapsed_seconds | if length == 0 then null else tonumber end),
+              elapsed_seconds: ($elapsed | if length == 0 then null else tonumber end),
+              early_declined: ($early_declined | tonumber) == 1,
               connections: $connections,
               heartbeats: $heartbeats,
               declines: $declines,
               registration_rejected: $reg_rejected,
-              session_failed: $session_failed
+              session_failed: $session_failed,
+              exit_route: ($exit_route | if length == 0 then null else . end),
+              decline_reason: ($decline_reason | if length == 0 then null else . end)
             }' > "$LIVE_DIR/summary.json"
           cat "$LIVE_DIR/summary.json"
           {
-            echo '### live-us'
+            echo '### live-us (proxy single-ip)'
             echo '```json'
             cat "$LIVE_DIR/summary.json"
+            echo '```'
+            echo '### probe'
+            echo '```json'
+            cat "$LIVE_DIR/probe.json" || true
             echo '```'
             echo '### registrasi'
             echo '```text'
@@ -212,7 +299,7 @@ jobs:
             echo '```'
             echo '### event terakhir'
             echo '```text'
-            grep -E 'sesi kontrol terhubung|heartbeat dikirim|tunnel_init_decline|registrasi permanen ditolak|sesi worker gagal|shutdown' "$LIVE_DIR/run.log" | tail -n 40 || true
+            grep -E 'probe awal selesai|tidak ada proxy eligible|sesi kontrol terhubung|heartbeat dikirim|tunnel_init_decline|registrasi permanen ditolak|sesi worker gagal|shutdown|sinyal' "$LIVE_DIR/run.log" | tail -n 40 || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Unggah evidence
@@ -221,8 +308,8 @@ jobs:
         with:
           name: live-us-${{ github.run_id }}
           path: |
-            ${{ runner.temp }}/earnappd-live/doctor.json
-            ${{ runner.temp }}/earnappd-live/doctor.err
+            ${{ runner.temp }}/earnappd-live/probe.json
+            ${{ runner.temp }}/earnappd-live/probe.log
             ${{ runner.temp }}/earnappd-live/register.log
             ${{ runner.temp }}/earnappd-live/run.log
             ${{ runner.temp }}/earnappd-live/summary.json
