@@ -251,8 +251,12 @@ jobs:
             printf '%s\n' "--- percobaan ${attempt} ($(date -u +%FT%TZ)) ---" >> "$raw"
             "$BIN" --data-dir "$LIVE_DATA" run --single-ip "$SINGLE_IP" \
               --proxy-file "$LIVE_DIR/eligible.txt" --max-workers "$MAX_WORKERS" \
-              >> "$raw" 2>&1 &
+              > >(tee -a "$raw" | sed -u -E \
+                -e 's/sdk-node-[0-9a-fA-F]{32}/sdk-node-REDACTED/g' \
+                -e 's/sdk-node-…[0-9a-fA-F]{4}/sdk-node-REDACTED/g' \
+                -e 's#https://earnapp\.com/r/[^[:space:]]+#https://earnapp.com/r/REDACTED#g') 2>&1 &
             pid=$!
+            next_status=$(( $(date +%s) + 30 ))
             while kill -0 "$pid" 2>/dev/null; do
               if grep -q 'tunnel_init_decline' "$raw" 2>/dev/null; then
                 sleep 1
@@ -265,6 +269,11 @@ jobs:
                 kill -TERM "$pid" 2>/dev/null || true
                 break
               fi
+              loop_now=$(date +%s)
+              if [ "$loop_now" -ge "$next_status" ]; then
+                echo "[status attempt=${attempt} elapsed=$((loop_now - start))s session=$(grep -c 'sesi kontrol terhubung' "$raw" 2>/dev/null || true) streams=$(grep -c 'tunnel stream tunnel terbuka' "$raw" 2>/dev/null || true) declines=$(grep -c 'tunnel_init_decline' "$raw" 2>/dev/null || true)]"
+                next_status=$((loop_now + 30))
+              fi
               sleep 5
             done
             for _ in $(seq 1 30); do
@@ -276,6 +285,7 @@ jobs:
             fi
             attempt_rc=0
             wait "$pid" || attempt_rc=$?
+            sleep 1
             now=$(date +%s)
             session_after=$(grep -c 'sesi kontrol terhubung' "$raw" 2>/dev/null || true)
             attempt_session=0
