@@ -370,7 +370,10 @@ fn test_mode_butuh_env_dan_data_dir_eksplisit() -> TestResult {
 fn doctor_menolak_konflik_flag_dan_limit_nol() -> TestResult {
     let dir = TempDir::new("doctor-flags")?;
     let out = run_cli_args(
-        &cli_args(&dir, &["doctor", "--mode", "direct", "--single-country", "DE"]),
+        &cli_args(
+            &dir,
+            &["doctor", "--mode", "direct", "--single-country", "DE"],
+        ),
         &[],
     )?;
     ensure_exit(&out, 2)?;
